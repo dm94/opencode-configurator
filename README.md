@@ -78,10 +78,29 @@ You can edit `name`, `description`, auto-invoke and the instructions body, or cr
 
 ## Screenshots
 
-<!-- Add images here, for example:
+### Agents tab
+
+Edit an agent and its permission rules in one place.
+
 ![Agents tab](docs/screenshots/agents.png)
+
+### MCP servers
+
+Add local or remote MCP servers with command, environment, headers and OAuth.
+
+![MCP servers tab](docs/screenshots/mcps.png)
+
+### Skills
+
+Find, create and edit `SKILL.md` files.
+
+![Skills tab](docs/screenshots/skills.png)
+
+### Subagents matrix
+
+Control which subagents each agent can launch.
+
 ![Subagents matrix](docs/screenshots/subagents.png)
--->
 
 Screenshots welcome! Open a pull request with images in `docs/screenshots/`.
 
