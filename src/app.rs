@@ -126,6 +126,37 @@ fn rule_action_label(lang: Lang, action: &str) -> String {
     }
 }
 
+/// Options of the action dropdown: wildcard, built-in actions, then one per MCP server.
+fn rule_action_options(servers: &[String]) -> Vec<String> {
+    let mut actions: Vec<String> = vec!["*".to_string()];
+    for act in RULE_ACTIONS {
+        actions.push(act.to_string());
+    }
+    for srv in servers {
+        let act = model::mcp_action(srv);
+        if !actions.contains(&act) {
+            actions.push(act);
+        }
+    }
+    actions
+}
+
+/// Build a rule from the inputs of the "Add rule" row.
+/// The action must be one of the dropdown options and the resource cannot be empty.
+fn build_new_rule(
+    action: &str,
+    resource: &str,
+    effect: &str,
+    options: &[String],
+) -> Result<Rule, ()> {
+    let action = action.trim();
+    let resource = resource.trim();
+    if action.is_empty() || resource.is_empty() || !options.iter().any(|o| o == action) {
+        return Err(());
+    }
+    Ok(Rule::new(action, resource, effect))
+}
+
 fn effect_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, lang: Lang) -> bool {
     let before = value.clone();
     let label = match value.as_deref() {
@@ -277,7 +308,11 @@ impl App {
     }
 
     fn is_dirty(&self) -> bool {
-        Self::snapshot(&self.config) != self.saved_json
+        Self::config_changed(&self.config, &self.saved_json)
+    }
+
+    fn config_changed(config: &Config, saved_json: &str) -> bool {
+        Self::snapshot(config) != saved_json
     }
 
     fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
@@ -962,16 +997,7 @@ impl App {
                         a.permissions.remove(i);
                     }
                     ui.add_space(4.0);
-                    let mut actions: Vec<String> = vec!["*".to_string()];
-                    for act in RULE_ACTIONS {
-                        actions.push(act.to_string());
-                    }
-                    for srv in &servers {
-                        let act = model::mcp_action(srv);
-                        if !actions.contains(&act) {
-                            actions.push(act);
-                        }
-                    }
+                    let actions = rule_action_options(&servers);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("new_rule_action")
                             .selected_text(rule_action_label(lang, &self.new_rule_action))
@@ -1007,17 +1033,21 @@ impl App {
                                 }
                             });
                         if ui.button(t(lang, "agents.add_rule")).clicked() {
-                            let action = self.new_rule_action.trim().to_string();
-                            let resource = self.new_rule_resource.trim().to_string();
-                            if action.is_empty() || resource.is_empty() {
-                                self.set_status(StatusKind::Err, t(lang, "agents.rule_err"));
-                            } else {
-                                a.permissions.push(Rule::new(
-                                    action,
-                                    resource,
-                                    self.new_rule_effect.clone(),
-                                ));
-                                self.new_rule_action.clear();
+                            match build_new_rule(
+                                &self.new_rule_action,
+                                &self.new_rule_resource,
+                                &self.new_rule_effect,
+                                &actions,
+                            ) {
+                                Ok(rule) => {
+                                    a.permissions.push(rule);
+                                    self.new_rule_action.clear();
+                                    self.new_rule_resource.clear();
+                                }
+                                Err(()) => self.set_status(
+                                    StatusKind::Err,
+                                    t(lang, "agents.rule_err"),
+                                ),
                             }
                         }
                     });
@@ -1669,5 +1699,87 @@ impl eframe::App for App {
             Tab::Skills => self.skills_tab(ui),
             Tab::Subagents => self.subagents_tab(ui),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_action_options_include_wildcard_builtins_and_mcp_once() {
+        let servers = vec![
+            "context7".to_string(),
+            "my.server".to_string(),
+            "context7".to_string(),
+        ];
+        let options = rule_action_options(&servers);
+        assert_eq!(options.first().map(String::as_str), Some("*"));
+        for act in RULE_ACTIONS {
+            assert!(
+                options.iter().any(|o| o == act),
+                "missing built-in action {act}"
+            );
+        }
+        assert!(options.iter().any(|o| o == "context7_*"));
+        assert!(options.iter().any(|o| o == "my_server_*"));
+        let mut unique = options.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), options.len(), "duplicated options");
+    }
+
+    #[test]
+    fn build_new_rule_rejects_empty_or_unknown_action() {
+        let options = rule_action_options(&["context7".to_string()]);
+        assert!(build_new_rule("", "*", "allow", &options).is_err());
+        // Old V1 names are not in the dropdown.
+        assert!(build_new_rule("bash", "*", "allow", &options).is_err());
+        assert!(build_new_rule("unknown_action", "*", "allow", &options).is_err());
+        assert!(build_new_rule("shell", "", "allow", &options).is_err());
+        assert!(build_new_rule("shell", "   ", "allow", &options).is_err());
+    }
+
+    #[test]
+    fn build_new_rule_accepts_options_and_trims_inputs() {
+        let options = rule_action_options(&["context7".to_string()]);
+        let rule = build_new_rule(" shell ", " git status * ", "ask", &options).unwrap();
+        assert_eq!(rule, Rule::new("shell", "git status *", "ask"));
+        let wildcard = build_new_rule("*", "*", "deny", &options).unwrap();
+        assert_eq!(wildcard, Rule::new("*", "*", "deny"));
+        let mcp = build_new_rule("context7_*", "*", "allow", &options).unwrap();
+        assert_eq!(mcp, Rule::new("context7_*", "*", "allow"));
+    }
+
+    #[test]
+    fn dirty_state_follows_config_changes() {
+        let mut config = Config::new();
+        let saved = App::snapshot(&config);
+        assert!(!App::config_changed(&config, &saved));
+
+        config
+            .agents
+            .insert("reviewer".into(), Agent::default());
+        assert!(App::config_changed(&config, &saved));
+
+        // Saving resets the dirty state.
+        let saved = App::snapshot(&config);
+        assert!(!App::config_changed(&config, &saved));
+
+        config
+            .mcp
+            .servers
+            .insert("context7".into(), McpServer::default());
+        assert!(App::config_changed(&config, &saved));
+        let saved = App::snapshot(&config);
+        assert!(!App::config_changed(&config, &saved));
+
+        config.agents.get_mut("reviewer").unwrap().description = Some("Reviews code".into());
+        assert!(App::config_changed(&config, &saved));
+        let saved = App::snapshot(&config);
+        assert!(!App::config_changed(&config, &saved));
+
+        config.agents.remove("reviewer");
+        assert!(App::config_changed(&config, &saved));
     }
 }
