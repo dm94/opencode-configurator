@@ -441,16 +441,28 @@ impl App {
                 }
             }
             AgentKey::File(path) => {
-                if let Some(file) = self.agent_files.iter_mut().find(|f| &f.path == path) {
-                    file.agent = agent;
-                    match agents::write_agent_file(file, lang) {
-                        Ok(true) => {
-                            let msg = f(lang, "status.saved", &[&file.path.display().to_string()]);
+                let Some(mut candidate) = self
+                    .agent_files
+                    .iter()
+                    .find(|f| &f.path == path)
+                    .cloned()
+                else {
+                    return;
+                };
+                candidate.agent = agent;
+                match agents::write_agent_file(&candidate, lang) {
+                    Ok(written) => {
+                        let rendered = agents::render_agent_md(&candidate);
+                        if let Some(file) = self.agent_files.iter_mut().find(|f| &f.path == path) {
+                            file.agent = candidate.agent;
+                            file.set_raw(rendered);
+                        }
+                        if written {
+                            let msg = f(lang, "status.saved", &[&path.display().to_string()]);
                             self.set_status(StatusKind::Ok, msg);
                         }
-                        Ok(false) => {}
-                        Err(e) => self.set_status(StatusKind::Err, e),
                     }
+                    Err(e) => self.set_status(StatusKind::Err, e),
                 }
             }
         }
@@ -751,6 +763,7 @@ impl App {
                 self.selected_agent = None;
                 return;
             };
+            let original = a.clone();
             let is_file = matches!(key, AgentKey::File(_));
             let name = match &key {
                 AgentKey::Config(id) => id.clone(),
@@ -1120,7 +1133,7 @@ impl App {
                 }
                 self.selected_agent = None;
                 self.refresh_agents();
-            } else {
+            } else if a != original {
                 self.commit_agent(&key, a);
             }
         });

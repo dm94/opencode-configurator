@@ -18,6 +18,15 @@ pub struct AgentFile {
     pub agent: Agent,
     /// Frontmatter keys we do not edit (name, temperature, request, ...) kept as raw lines.
     pub extra_lines: Vec<String>,
+    /// Exact file content read from disk when the file was loaded.
+    raw: String,
+}
+
+impl AgentFile {
+    /// Update the known on-disk content after this app writes the file.
+    pub fn set_raw(&mut self, raw: String) {
+        self.raw = raw;
+    }
 }
 
 fn unquote(s: &str) -> String {
@@ -321,19 +330,25 @@ pub fn read_agent_file(path: &Path, path_id: &str, source: &str) -> Option<Agent
         source: source.to_string(),
         agent,
         extra_lines,
+        raw,
     })
 }
 
 /// Write the agent Markdown file. Returns `true` only when the file content changed.
+/// Fails when the file on disk changed since it was loaded, so external edits are not overwritten.
 pub fn write_agent_file(file: &AgentFile, lang: Lang) -> Result<bool, String> {
+    let path = &file.path;
+    let current = fs::read_to_string(path)
+        .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
     let text = render_agent_md(file);
-    if let Ok(current) = fs::read_to_string(&file.path) {
-        if current == text {
-            return Ok(false);
-        }
+    if current == text || current.replace("\r\n", "\n") == text {
+        return Ok(false);
     }
-    fs::write(&file.path, text)
-        .map_err(|e| f(lang, "err.write", &[&file.path.display().to_string(), &e.to_string()]))?;
+    if current != file.raw {
+        return Err(f(lang, "agents.err_changed", &[&path.display().to_string()]));
+    }
+    fs::write(path, text)
+        .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))?;
     Ok(true)
 }
 
@@ -425,6 +440,7 @@ mod tests {
             source: "global".into(),
             agent: a,
             extra_lines: extra,
+            raw: String::new(),
         };
         let text = render_agent_md(&file);
         let (back, _, body) = parse_agent_md(&text);
@@ -447,6 +463,35 @@ mod tests {
             );
         }
         assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn write_agent_file_skips_unchanged_crlf_file() {
+        let root = std::env::temp_dir().join(format!("occ-agent-write-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("reviewer.md");
+        let raw = "---\r\ndescription: Review\r\nmode: subagent\r\n---\r\n\r\nBody\r\n";
+        fs::write(&path, raw).unwrap();
+        let file = read_agent_file(&path, "reviewer", "global").unwrap();
+        assert_eq!(write_agent_file(&file, Lang::all()[0]), Ok(false));
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_agent_file_rejects_external_change() {
+        let root = std::env::temp_dir().join(format!("occ-agent-ext-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("reviewer.md");
+        let raw = "---\ndescription: Review\nmode: subagent\n---\n\nBody\n";
+        fs::write(&path, raw).unwrap();
+        let mut file = read_agent_file(&path, "reviewer", "global").unwrap();
+        let external = "---\ndescription: Edited outside\nmode: subagent\n---\n\nBody\n";
+        fs::write(&path, external).unwrap();
+        file.agent.description = Some("Changed in app".into());
+        assert!(write_agent_file(&file, Lang::all()[0]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), external);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

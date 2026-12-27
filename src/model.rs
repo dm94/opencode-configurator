@@ -29,7 +29,7 @@ impl Rule {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

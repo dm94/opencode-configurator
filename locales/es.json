@@ -36,6 +36,7 @@
   "agents.err_id": "Escribe un ID para el agente.",
   "agents.err_space": "El ID no puede tener espacios.",
   "agents.err_exists": "El agente '{0}' ya existe.",
+  "agents.err_changed": "No se guardó: el archivo cambió en disco desde que se cargó: {0}. Vuelve a seleccionar el agente para recargarlo.",
   "agents.added": "Agente '{0}' añadido.",
   "agents.builtin": "Añadir agente integrado:",
   "agents.builtin_added": "Agente integrado '{0}' añadido para sobrescribir.",

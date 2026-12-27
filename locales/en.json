@@ -36,6 +36,7 @@
   "agents.err_id": "Type an agent ID.",
   "agents.err_space": "The ID cannot contain spaces.",
   "agents.err_exists": "Agent '{0}' already exists.",
+  "agents.err_changed": "Not saved: the file changed on disk since it was loaded: {0}. Select the agent again to reload it.",
   "agents.added": "Agent '{0}' added.",
   "agents.builtin": "Add built-in agent:",
   "agents.builtin_added": "Built-in agent '{0}' added to override.",

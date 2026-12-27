@@ -36,6 +36,7 @@
   "agents.err_id": "Saisissez un ID d'agent.",
   "agents.err_space": "L'ID ne peut pas contenir d'espaces.",
   "agents.err_exists": "L'agent '{0}' existe déjà.",
+  "agents.err_changed": "Non enregistré : le fichier a changé sur le disque depuis son chargement : {0}. Sélectionnez à nouveau l'agent pour le recharger.",
   "agents.added": "Agent '{0}' ajouté.",
   "agents.builtin": "Ajouter un agent intégré :",
   "agents.builtin_added": "Agent intégré '{0}' ajouté pour le remplacer.",
