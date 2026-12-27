@@ -17,6 +17,35 @@ impl App {
         Self::config_changed(&self.config, &self.saved_json)
     }
 
+    pub(super) fn skill_snapshot(doc: &SkillDoc, autoinvoke: bool) -> String {
+        format!(
+            "{:?}\u{1}{:?}\u{1}{:?}\u{1}{autoinvoke}",
+            doc.name, doc.description, doc.body
+        )
+    }
+
+    /// True when the skill editor has changes that were not written to disk.
+    pub(super) fn skill_dirty(&self) -> bool {
+        let (Some(_), Some(saved)) = (&self.skill_edit.loaded, &self.skill_edit.saved) else {
+            return false;
+        };
+        Self::skill_snapshot(&self.skill_edit.doc, self.skill_edit.autoinvoke) != *saved
+    }
+
+    /// True when the config or the skill editor has unsaved changes.
+    pub(super) fn has_unsaved(&self) -> bool {
+        self.is_dirty() || self.skill_dirty()
+    }
+
+    /// Drop pending edits without writing them to disk.
+    pub(super) fn discard_changes(&mut self) {
+        self.saved_json = Self::snapshot(&self.config);
+        self.skill_edit.saved = Some(Self::skill_snapshot(
+            &self.skill_edit.doc,
+            self.skill_edit.autoinvoke,
+        ));
+    }
+
     pub(super) fn config_changed(config: &Config, saved_json: &str) -> bool {
         Self::snapshot(config) != saved_json
     }
@@ -47,6 +76,7 @@ impl App {
                 self.mcp_edit.loaded = None;
                 self.skill_edit.selected = None;
                 self.skill_edit.loaded = None;
+                self.skill_edit.saved = None;
                 self.refresh_agents();
                 self.refresh_skills();
             }
@@ -57,11 +87,11 @@ impl App {
         }
     }
 
-    pub(super) fn save_current(&mut self) {
+    pub(super) fn save_current(&mut self) -> bool {
         let lang = self.lang;
         let Some(p) = self.loaded_path.clone() else {
             self.set_status(StatusKind::Err, crate::i18n::t(lang, "status.save_blocked"));
-            return;
+            return false;
         };
         match self.config.save(&p, lang) {
             Ok(()) => {
@@ -70,9 +100,75 @@ impl App {
                     StatusKind::Ok,
                     f(lang, "status.saved", &[&p.display().to_string()]),
                 );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Err, e);
+                false
+            }
+        }
+    }
+
+    /// Write the edited skill to disk. Returns false and keeps the editor open on error.
+    pub(super) fn save_current_skill(&mut self) -> bool {
+        let lang = self.lang;
+        let Some(path) = self.skill_edit.loaded.clone() else {
+            return true;
+        };
+        match write_skill_file(&path, &self.skill_edit.doc, self.skill_edit.autoinvoke, lang) {
+            Ok(()) => {
+                self.skill_edit.saved = Some(Self::skill_snapshot(
+                    &self.skill_edit.doc,
+                    self.skill_edit.autoinvoke,
+                ));
+                self.set_status(
+                    StatusKind::Ok,
+                    f(lang, "skills.saved", &[&path.display().to_string()]),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Err, e);
+                false
+            }
+        }
+    }
+
+    /// Create a new skill in the project and select it.
+    pub(super) fn create_skill_now(&mut self, id: &str) {
+        let lang = self.lang;
+        let id = id.trim().to_string();
+        let doc = SkillDoc {
+            name: id.clone(),
+            description: String::new(),
+            body: String::new(),
+        };
+        match skills::create_skill(&self.base_dir, &id, &doc, true, lang) {
+            Ok(path) => {
+                self.set_status(
+                    StatusKind::Ok,
+                    f(lang, "skills.created", &[&path.display().to_string()]),
+                );
+                self.skill_edit.new_id.clear();
+                self.skill_edit.selected = Some(id);
+                self.skill_edit.loaded = None;
+                self.skill_edit.saved = None;
+                self.refresh_skills();
             }
             Err(e) => self.set_status(StatusKind::Err, e),
         }
+    }
+
+    /// Save the config and the skill editor when they have pending edits.
+    pub(super) fn save_all(&mut self) -> bool {
+        let mut ok = true;
+        if self.is_dirty() {
+            ok = self.save_current();
+        }
+        if ok && self.skill_dirty() {
+            ok = self.save_current_skill();
+        }
+        ok
     }
 
     pub(super) fn refresh_agents(&mut self) {

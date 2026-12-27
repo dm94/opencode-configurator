@@ -178,5 +178,9 @@
   "sub.short_hint": "Pick what each agent can launch. Each cell adds a rule; the last matching rule wins.",
   "sub.how": "How do these rules work?",
   "agents.rule_action_pick": "Choose an action...",
-  "agents.rule_action_any": "All actions (*)"
+  "agents.rule_action_any": "All actions (*)",
+  "confirm.unsaved_title": "Unsaved changes",
+  "confirm.unsaved_body": "You have unsaved changes. Do you want to save them before you continue?",
+  "confirm.save": "Save and continue",
+  "confirm.discard": "Discard changes"
 }

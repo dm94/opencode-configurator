@@ -34,6 +34,15 @@ enum Tab {
     Subagents,
 }
 
+/// Action that waits for the user to save, discard or cancel pending edits.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum PendingChange {
+    Load(PathBuf),
+    SelectSkill(String),
+    CreateSkill(String),
+    Close,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
     Info,
@@ -88,6 +97,8 @@ pub struct App {
     agent_edit: AgentsState,
     mcp_edit: McpState,
     skill_edit: SkillsState,
+    // Action held until the user decides what to do with unsaved changes.
+    pending_change: Option<PendingChange>,
 }
 
 fn mode_label(lang: Lang, mode: &str) -> String {
@@ -294,9 +305,11 @@ impl App {
                 doc: SkillDoc::default(),
                 autoinvoke: true,
                 loaded: None,
+                saved: None,
                 new_id: String::new(),
                 new_source: String::new(),
             },
+            pending_change: None,
         };
         app.refresh_agents();
         app.refresh_skills();
@@ -306,6 +319,78 @@ impl App {
     fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
         self.status = text.into();
         self.status_kind = kind;
+    }
+
+    /// Run an action now, or ask the user first if there are unsaved changes.
+    fn request_change(&mut self, change: PendingChange) {
+        if self.has_unsaved() {
+            self.pending_change = Some(change);
+        } else {
+            self.apply_change(change);
+        }
+    }
+
+    fn apply_change(&mut self, change: PendingChange) {
+        match change {
+            PendingChange::Load(p) => self.load_path(p),
+            PendingChange::SelectSkill(id) => {
+                self.skill_edit.selected = Some(id);
+            }
+            PendingChange::CreateSkill(id) => self.create_skill_now(&id),
+            PendingChange::Close => {}
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(change) = self.pending_change.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut decision: Option<u8> = None;
+        egui::Modal::new(egui::Id::new("pending_change_dialog")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading(t(lang, "confirm.unsaved_title"));
+            ui.add_space(6.0);
+            ui.label(t(lang, "confirm.unsaved_body"));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button(t(lang, "confirm.save")).clicked() {
+                    decision = Some(1);
+                }
+                if ui.button(t(lang, "confirm.discard")).clicked() {
+                    decision = Some(2);
+                }
+                if ui.button(t(lang, "common.cancel")).clicked() {
+                    decision = Some(3);
+                }
+            });
+        });
+        match decision {
+            Some(1) => {
+                self.pending_change = None;
+                if self.save_all() {
+                    match change {
+                        PendingChange::Close => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        other => self.apply_change(other),
+                    }
+                }
+                // If the save fails, the editor stays open with the changes and the action is cancelled.
+            }
+            Some(2) => {
+                self.pending_change = None;
+                match change {
+                    PendingChange::Close => {
+                        self.discard_changes();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    other => self.apply_change(other),
+                }
+            }
+            Some(3) => self.pending_change = None,
+            _ => {}
+        }
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
@@ -354,7 +439,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(&current_text).weak().small());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let dirty = self.is_dirty();
+                    let dirty = self.has_unsaved();
                     let label = egui::RichText::new(t(lang, "top.save")).strong();
                     let save_btn = if dirty {
                         egui::Button::new(label).fill(ui.visuals().selection.bg_fill)
@@ -382,7 +467,7 @@ impl App {
             });
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                if self.is_dirty() {
+                if self.has_unsaved() {
                     ui.label(
                         egui::RichText::new(t(lang, "top.unsaved"))
                             .color(WARN_COLOR)
@@ -415,21 +500,28 @@ impl App {
         });
 
         if let Some(p) = scope_action {
-            self.load_path(p);
+            self.request_change(PendingChange::Load(p));
         } else if load_now {
             let p = PathBuf::from(self.path_input.trim());
-            self.load_path(p);
+            self.request_change(PendingChange::Load(p));
         }
         if save_now {
-            self.save_current();
+            self.save_all();
         }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.has_unsaved()
+            && self.pending_change.is_none()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_change = Some(PendingChange::Close);
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.save_current();
+            self.save_all();
         }
         self.top_bar(ctx);
         let lang = self.lang;
@@ -466,6 +558,7 @@ impl eframe::App for App {
             Tab::Skills => self.skills_tab(ui),
             Tab::Subagents => self.subagents_tab(ui),
         });
+        self.confirm_dialog(ctx);
     }
 }
 

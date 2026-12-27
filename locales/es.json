@@ -178,5 +178,9 @@
   "sub.short_hint": "Elige qué puede lanzar cada agente. Cada celda añade una regla; la última que coincide gana.",
   "sub.how": "¿Cómo funcionan estas reglas?",
   "agents.rule_action_pick": "Elige una acción...",
-  "agents.rule_action_any": "Todas las acciones (*)"
+  "agents.rule_action_any": "Todas las acciones (*)",
+  "confirm.unsaved_title": "Cambios sin guardar",
+  "confirm.unsaved_body": "Tienes cambios sin guardar. ¿Quieres guardarlos antes de continuar?",
+  "confirm.save": "Guardar y continuar",
+  "confirm.discard": "Descartar cambios"
 }

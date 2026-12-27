@@ -1,4 +1,4 @@
-use crate::i18n::{f, t};
+use crate::i18n::t;
 use crate::skills::{self, SkillDoc};
 use eframe::egui;
 
@@ -8,6 +8,8 @@ impl App {
     pub(super) fn skills_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         let mut refresh = false;
+        let mut select_skill: Option<String> = None;
+        let mut create_skill: Option<String> = None;
         egui::SidePanel::left("skills_side")
             .resizable(true)
             .default_width(300.0)
@@ -27,7 +29,7 @@ impl App {
                             .selectable_label(self.skill_edit.selected.as_deref() == Some(sk.id.as_str()), label)
                             .clicked()
                         {
-                            self.skill_edit.selected = Some(sk.id.clone());
+                            select_skill = Some(sk.id.clone());
                         }
                     }
                 });
@@ -40,25 +42,7 @@ impl App {
                             .desired_width(140.0),
                     );
                     if ui.button(t(lang, "skills.create_btn")).clicked() {
-                        let id = self.skill_edit.new_id.trim().to_string();
-                        let doc = SkillDoc {
-                            name: id.clone(),
-                            description: String::new(),
-                            body: String::new(),
-                        };
-                        match skills::create_skill(&self.base_dir, &id, &doc, true, lang) {
-                            Ok(path) => {
-                                self.set_status(
-                                    StatusKind::Ok,
-                                    f(lang, "skills.created", &[&path.display().to_string()]),
-                                );
-                                self.skill_edit.new_id.clear();
-                                self.skill_edit.selected = Some(id);
-                                self.skill_edit.loaded = None;
-                                refresh = true;
-                            }
-                            Err(e) => self.set_status(StatusKind::Err, e),
-                        }
+                        create_skill = Some(self.skill_edit.new_id.trim().to_string());
                     }
                 });
                 ui.label(egui::RichText::new(t(lang, "skills.create_path")).weak().small());
@@ -105,6 +89,14 @@ impl App {
         if refresh {
             self.refresh_skills();
         }
+        if let Some(id) = select_skill {
+            if self.skill_edit.selected.as_deref() != Some(id.as_str()) {
+                self.request_change(PendingChange::SelectSkill(id));
+            }
+        }
+        if let Some(id) = create_skill {
+            self.request_change(PendingChange::CreateSkill(id));
+        }
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(id) = self.skill_edit.selected.clone() else {
@@ -137,6 +129,10 @@ impl App {
                     }
                 }
                 self.skill_edit.loaded = Some(info.path.clone());
+                self.skill_edit.saved = Some(Self::skill_snapshot(
+                    &self.skill_edit.doc,
+                    self.skill_edit.autoinvoke,
+                ));
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -179,21 +175,7 @@ impl App {
                     ))
                     .clicked()
                 {
-                    match super::disk::write_skill_file(
-                        &info.path,
-                        &self.skill_edit.doc,
-                        self.skill_edit.autoinvoke,
-                        lang,
-                    ) {
-                        Ok(()) => {
-                            self.set_status(
-                                StatusKind::Ok,
-                                f(lang, "skills.saved", &[&info.path.display().to_string()]),
-                            );
-                            self.skill_edit.loaded = None;
-                        }
-                        Err(e) => self.set_status(StatusKind::Err, e),
-                    }
+                    self.save_current_skill();
                 }
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(t(lang, "skills.perm_hint")).weak().small());

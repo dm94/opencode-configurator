@@ -35,6 +35,8 @@ pub(super) struct SkillsState {
     pub(super) doc: SkillDoc,
     pub(super) autoinvoke: bool,
     pub(super) loaded: Option<PathBuf>,
+    /// Snapshot of the buffers when the skill was loaded or saved.
+    pub(super) saved: Option<String>,
     pub(super) new_id: String,
     pub(super) new_source: String,
 }
