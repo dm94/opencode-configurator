@@ -28,6 +28,13 @@ enum Tab {
     Subagents,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Info,
+    Ok,
+    Err,
+}
+
 const BUILTINS: [(&str, &str); 4] = [
     ("build", "primary"),
     ("plan", "primary"),
@@ -35,13 +42,21 @@ const BUILTINS: [(&str, &str); 4] = [
     ("explore", "subagent"),
 ];
 
+const OK_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 200, 135);
+const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 90);
+const ERR_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 120, 110);
+
 pub struct App {
     base_dir: PathBuf,
     path_input: String,
     config: Config,
+    saved_json: String,
     status: String,
+    status_kind: StatusKind,
     tab: Tab,
     lang: Lang,
+    // Confirmation of a delete action, keyed by "agent:<id>", "file:<path>" or "mcp:<name>"
+    pending_delete: Option<String>,
     // Agents
     agent_files: Vec<AgentFile>,
     selected_agent: Option<AgentKey>,
@@ -65,6 +80,23 @@ pub struct App {
     skill_loaded: Option<PathBuf>,
     new_skill_id: String,
     new_source: String,
+}
+
+fn mode_label(lang: Lang, mode: &str) -> String {
+    match mode {
+        "primary" => t(lang, "agents.mode.primary").to_string(),
+        "subagent" => t(lang, "agents.mode.subagent").to_string(),
+        "all" => t(lang, "agents.mode.all").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn mcp_kind_label(lang: Lang, kind: &str) -> String {
+    match kind {
+        "remote" => t(lang, "mcp.kind.remote").to_string(),
+        "local" => t(lang, "mcp.kind.local").to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn effect_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, lang: Lang) -> bool {
@@ -150,28 +182,43 @@ fn opt_multiline(ui: &mut egui::Ui, value: &mut Option<String>, rows: usize, hin
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut style = (*cc.egui_ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
+        cc.egui_ctx.set_style(style);
+
         let lang = Lang::from_system();
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (path, config, status) = if base_dir.join("opencode.jsonc").exists() {
+        let (path, config, status, status_kind) = if base_dir.join("opencode.jsonc").exists() {
             let p = base_dir.join("opencode.jsonc");
-            let (c, s) = Self::load_config(&p, lang);
-            (p, c, s)
+            let (c, s, k) = Self::load_config(&p, lang);
+            (p, c, s, k)
         } else if base_dir.join("opencode.json").exists() {
             let p = base_dir.join("opencode.json");
-            let (c, s) = Self::load_config(&p, lang);
-            (p, c, s)
+            let (c, s, k) = Self::load_config(&p, lang);
+            (p, c, s, k)
         } else {
             let p = base_dir.join("opencode.jsonc");
-            (p, Config::new(), t(lang, "status.no_file").to_string())
+            (
+                p,
+                Config::new(),
+                t(lang, "status.no_file").to_string(),
+                StatusKind::Info,
+            )
         };
+        let saved_json = Self::snapshot(&config);
         let mut app = App {
             base_dir,
             path_input: path.to_string_lossy().to_string(),
             config,
+            saved_json,
             status,
+            status_kind,
             tab: Tab::Agents,
             lang,
+            pending_delete: None,
             agent_files: Vec::new(),
             selected_agent: None,
             new_agent: String::new(),
@@ -198,18 +245,38 @@ impl App {
         app
     }
 
-    fn load_config(path: &Path, lang: Lang) -> (Config, String) {
+    fn snapshot(config: &Config) -> String {
+        serde_json::to_string(config).unwrap_or_default()
+    }
+
+    fn is_dirty(&self) -> bool {
+        Self::snapshot(&self.config) != self.saved_json
+    }
+
+    fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_kind = kind;
+    }
+
+    fn load_config(path: &Path, lang: Lang) -> (Config, String, StatusKind) {
         match Config::load(path, lang) {
-            Ok(c) => (c, f(lang, "status.loaded", &[&path.display().to_string()])),
-            Err(e) => (Config::new(), e),
+            Ok(c) => (
+                c,
+                f(lang, "status.loaded", &[&path.display().to_string()]),
+                StatusKind::Ok,
+            ),
+            Err(e) => (Config::new(), e, StatusKind::Err),
         }
     }
 
     fn load_path(&mut self, path: PathBuf) {
-        let (config, status) = Self::load_config(&path, self.lang);
+        let (config, status, kind) = Self::load_config(&path, self.lang);
+        self.saved_json = Self::snapshot(&config);
         self.config = config;
         self.path_input = path.to_string_lossy().to_string();
         self.status = status;
+        self.status_kind = kind;
+        self.pending_delete = None;
         self.selected_agent = None;
         self.selected_mcp = None;
         self.mcp_loaded = None;
@@ -217,6 +284,25 @@ impl App {
         self.skill_loaded = None;
         self.refresh_agents();
         self.refresh_skills();
+    }
+
+    fn save_current(&mut self) {
+        let lang = self.lang;
+        let p = PathBuf::from(self.path_input.trim());
+        if p.as_os_str().is_empty() {
+            self.set_status(StatusKind::Err, t(lang, "status.need_path"));
+            return;
+        }
+        match self.config.save(&p, lang) {
+            Ok(()) => {
+                self.saved_json = Self::snapshot(&self.config);
+                self.set_status(
+                    StatusKind::Ok,
+                    f(lang, "status.saved", &[&p.display().to_string()]),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Err, e),
+        }
     }
 
     fn refresh_agents(&mut self) {
@@ -283,11 +369,11 @@ impl App {
                     file.agent = agent;
                     match agents::write_agent_file(file, lang) {
                         Ok(true) => {
-                            self.status =
-                                f(lang, "status.saved", &[&file.path.display().to_string()])
+                            let msg = f(lang, "status.saved", &[&file.path.display().to_string()]);
+                            self.set_status(StatusKind::Ok, msg);
                         }
                         Ok(false) => {}
-                        Err(e) => self.status = e,
+                        Err(e) => self.set_status(StatusKind::Err, e),
                     }
                 }
             }
@@ -323,82 +409,183 @@ impl App {
         self.mcp_loaded = self.selected_mcp.clone();
     }
 
+    fn add_agent_from_input(&mut self) {
+        let lang = self.lang;
+        let id = self.new_agent.trim().to_string();
+        if id.is_empty() {
+            self.set_status(StatusKind::Err, t(lang, "agents.err_id"));
+        } else if id.contains(char::is_whitespace) {
+            self.set_status(StatusKind::Err, t(lang, "agents.err_space"));
+        } else if self.config.agents.contains_key(&id) {
+            self.set_status(StatusKind::Err, f(lang, "agents.err_exists", &[&id]));
+        } else {
+            self.config.agents.insert(id.clone(), Agent::default());
+            self.selected_agent = Some(AgentKey::Config(id.clone()));
+            self.new_agent.clear();
+            self.set_status(StatusKind::Ok, f(lang, "agents.added", &[&id]));
+        }
+    }
+
+    fn add_builtin_agent(&mut self, id: &str, mode: &str) {
+        let lang = self.lang;
+        let a = Agent {
+            mode: Some(mode.to_string()),
+            ..Default::default()
+        };
+        self.config.agents.insert(id.to_string(), a);
+        self.selected_agent = Some(AgentKey::Config(id.to_string()));
+        self.set_status(
+            StatusKind::Ok,
+            f(lang, "agents.builtin_added", &[id]),
+        );
+    }
+
+    fn add_mcp_from_input(&mut self) {
+        let lang = self.lang;
+        let id = self.new_mcp.trim().to_string();
+        if id.is_empty() {
+            self.set_status(StatusKind::Err, t(lang, "mcp.err_name"));
+        } else if id.contains(char::is_whitespace) {
+            self.set_status(StatusKind::Err, t(lang, "mcp.err_space"));
+        } else if self.config.mcp.servers.contains_key(&id) {
+            self.set_status(StatusKind::Err, f(lang, "mcp.err_exists", &[&id]));
+        } else {
+            self.config.mcp.servers.insert(id.clone(), McpServer::default());
+            self.selected_mcp = Some(id.clone());
+            self.mcp_loaded = None;
+            self.new_mcp.clear();
+            self.set_status(StatusKind::Ok, f(lang, "mcp.added", &[&id]));
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        let project_path = self.base_dir.join("opencode.jsonc");
+        let global_dir = model::global_config_dir();
+        let global_path = if global_dir.join("opencode.jsonc").exists()
+            || !global_dir.join("opencode.json").exists()
+        {
+            global_dir.join("opencode.jsonc")
+        } else {
+            global_dir.join("opencode.json")
+        };
+        let current_text = self.path_input.trim().to_string();
+        let is_project = current_text == project_path.to_string_lossy();
+        let is_global = current_text == global_path.to_string_lossy();
+        let mut scope_action: Option<PathBuf> = None;
+        let mut load_now = false;
+        let mut save_now = false;
+
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
                 ui.heading(t(lang, "app.title"));
-                ui.separator();
+                ui.add_space(10.0);
                 if ui
-                    .button(t(lang, "top.project"))
+                    .selectable_label(is_project, t(lang, "top.project"))
                     .on_hover_text(t(lang, "top.project_hover"))
                     .clicked()
+                    && !is_project
                 {
-                    let p = self.base_dir.join("opencode.jsonc");
-                    self.load_path(p);
+                    scope_action = Some(project_path.clone());
                 }
                 if ui
-                    .button(t(lang, "top.global"))
+                    .selectable_label(is_global, t(lang, "top.global"))
                     .on_hover_text(t(lang, "top.global_hover"))
                     .clicked()
+                    && !is_global
                 {
-                    let dir = model::global_config_dir();
-                    let p = if dir.join("opencode.jsonc").exists() || !dir.join("opencode.json").exists() {
-                        dir.join("opencode.jsonc")
+                    scope_action = Some(global_path.clone());
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(&current_text).weak().small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dirty = self.is_dirty();
+                    let label = egui::RichText::new(t(lang, "top.save")).strong();
+                    let save_btn = if dirty {
+                        egui::Button::new(label).fill(ui.visuals().selection.bg_fill)
                     } else {
-                        dir.join("opencode.json")
+                        egui::Button::new(label)
                     };
-                    self.load_path(p);
-                }
-                ui.label(t(lang, "top.file"));
-                ui.add(egui::TextEdit::singleline(&mut self.path_input).desired_width(380.0));
-                if ui.button(t(lang, "top.load")).clicked() {
-                    let p = PathBuf::from(self.path_input.trim());
-                    self.load_path(p);
-                }
-                if ui.button(t(lang, "top.save")).clicked() {
-                    let p = PathBuf::from(self.path_input.trim());
-                    if p.as_os_str().is_empty() {
-                        self.status = t(lang, "status.need_path").into();
-                    } else {
-                        match self.config.save(&p, lang) {
-                            Ok(()) => {
-                                self.status = f(lang, "status.saved", &[&p.display().to_string()])
-                            }
-                            Err(e) => self.status = e,
-                        }
+                    if ui
+                        .add(save_btn)
+                        .on_hover_text(t(lang, "top.save_hover"))
+                        .clicked()
+                    {
+                        save_now = true;
                     }
-                }
-                ui.separator();
-                ui.label(t(lang, "top.language"));
-                egui::ComboBox::from_id_salt("lang_select")
-                    .selected_text(self.lang.label())
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for l in Lang::all() {
-                            ui.selectable_value(&mut self.lang, l, l.label());
-                        }
-                    });
+                    ui.add_space(8.0);
+                    egui::ComboBox::from_id_salt("lang_select")
+                        .selected_text(self.lang.label())
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for l in Lang::all() {
+                                ui.selectable_value(&mut self.lang, l, l.label());
+                            }
+                        });
+                    ui.label(egui::RichText::new(t(lang, "top.language")).weak());
+                });
             });
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&self.status).weak());
+                if self.is_dirty() {
+                    ui.label(
+                        egui::RichText::new(t(lang, "top.unsaved"))
+                            .color(WARN_COLOR)
+                            .small(),
+                    );
+                    ui.label(egui::RichText::new("·").weak());
+                }
+                let color = match self.status_kind {
+                    StatusKind::Info => ui.visuals().weak_text_color(),
+                    StatusKind::Ok => OK_COLOR,
+                    StatusKind::Err => ERR_COLOR,
+                };
+                ui.label(egui::RichText::new(&self.status).color(color).small());
             });
-            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                egui::RichText::new(t(lang, "top.file_advanced")).weak().small(),
+            )
+            .id_salt("file_advanced")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t(lang, "top.file"));
+                    ui.add(egui::TextEdit::singleline(&mut self.path_input).desired_width(460.0));
+                    if ui.button(t(lang, "top.load")).clicked() {
+                        load_now = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
         });
+
+        if let Some(p) = scope_action {
+            self.load_path(p);
+        } else if load_now {
+            let p = PathBuf::from(self.path_input.trim());
+            self.load_path(p);
+        }
+        if save_now {
+            self.save_current();
+        }
     }
 
     fn agents_tab(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
+        let mut add_builtin: Option<(&'static str, &'static str)> = None;
+        let mut add_builtin_center: Option<(&'static str, &'static str)> = None;
+
         egui::SidePanel::left("agents_side")
             .resizable(true)
-            .default_width(240.0)
+            .default_width(260.0)
             .show_inside(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.strong(t(lang, "agents.title"));
                 ui.label(egui::RichText::new(t(lang, "agents.select_hint")).weak().small());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                let list_h = (ui.available_height() - 190.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                     let entries = self.agent_entries();
                     if entries.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "agents.empty")).weak());
@@ -417,7 +604,7 @@ impl App {
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new(t(lang, "agents.group_files")).weak().small());
                         }
-                        let label = format!("{}  ({mode})", e.label);
+                        let label = format!("{}  ·  {}", e.label, mode_label(lang, &mode));
                         if ui
                             .selectable_label(self.selected_agent.as_ref() == Some(&e.key), label)
                             .clicked()
@@ -432,45 +619,51 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_agent)
                             .hint_text(t(lang, "agents.new_hint"))
-                            .desired_width(130.0),
+                            .desired_width(140.0),
                     );
                     if ui.button(t(lang, "agents.add")).clicked() {
-                        let id = self.new_agent.trim().to_string();
-                        if id.is_empty() {
-                            self.status = t(lang, "agents.err_id").into();
-                        } else if id.contains(char::is_whitespace) {
-                            self.status = t(lang, "agents.err_space").into();
-                        } else if self.config.agents.contains_key(&id) {
-                            self.status = f(lang, "agents.err_exists", &[&id]);
-                        } else {
-                            self.config.agents.insert(id.clone(), Agent::default());
-                            self.selected_agent = Some(AgentKey::Config(id.clone()));
-                            self.new_agent.clear();
-                            self.status = f(lang, "agents.added", &[&id]);
-                        }
+                        self.add_agent_from_input();
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.label(t(lang, "agents.builtin"));
                 ui.horizontal_wrapped(|ui| {
                     for (id, mode) in BUILTINS {
                         if !self.config.agents.contains_key(id) && ui.button(id).clicked() {
-                            let a = Agent {
-                                mode: Some(mode.to_string()),
-                                ..Default::default()
-                            };
-                            self.config.agents.insert(id.to_string(), a);
-                            self.selected_agent = Some(AgentKey::Config(id.to_string()));
-                            self.status = f(lang, "agents.builtin_added", &[id]);
+                            add_builtin = Some((id, mode));
                         }
                     }
                 });
             });
 
+        if let Some((id, mode)) = add_builtin {
+            self.add_builtin_agent(id, mode);
+        }
+
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(key) = self.selected_agent.clone() else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(t(lang, "agents.none_selected"));
+                let empty = self.agent_entries().is_empty();
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    if empty {
+                        ui.heading(t(lang, "agents.empty_title"));
+                        ui.add_space(6.0);
+                        ui.label(t(lang, "agents.empty_body"));
+                        ui.add_space(16.0);
+                        ui.label(egui::RichText::new(t(lang, "agents.builtin")).strong());
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, mode) in BUILTINS {
+                                if ui.button(format!("+ {id}")).clicked() {
+                                    add_builtin_center = Some((id, mode));
+                                }
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(t(lang, "agents.none_selected")).weak(),
+                        );
+                    }
                 });
                 return;
             };
@@ -489,7 +682,7 @@ impl App {
                     .unwrap_or_default(),
             };
             let info_line = match &key {
-                AgentKey::Config(id) => f(lang, "agents.info_config", &[id]),
+                AgentKey::Config(_) => t(lang, "agents.info_config").to_string(),
                 AgentKey::File(p) => {
                     let fnd = self.agent_files.iter().find(|f| &f.path == p);
                     let (source, path_id) = fnd
@@ -498,24 +691,51 @@ impl App {
                     f(
                         lang,
                         "agents.info_file",
-                        &[&source, &p.display().to_string(), &path_id],
+                        &[&p.display().to_string(), &path_id, &source],
                     )
                 }
             };
             let servers: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
             let skill_list: Vec<SkillInfo> = self.skills.clone();
+            let del_id = match &key {
+                AgentKey::Config(id) => format!("agent:{id}"),
+                AgentKey::File(p) => format!("file:{}", p.display()),
+            };
+            let confirming = self.pending_delete.as_deref() == Some(del_id.as_str());
             let mut delete_agent = false;
 
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.heading(&name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t(lang, "agents.delete")).clicked() {
-                            delete_agent = true;
+                        if confirming {
+                            if ui.button(t(lang, "common.cancel")).clicked() {
+                                self.pending_delete = None;
+                            }
+                            if ui
+                                .add(egui::Button::new(
+                                    egui::RichText::new(t(lang, "common.confirm_delete"))
+                                        .color(ERR_COLOR),
+                                ))
+                                .clicked()
+                            {
+                                delete_agent = true;
+                            }
+                        } else if ui.button(t(lang, "agents.delete")).clicked() {
+                            self.pending_delete = Some(del_id.clone());
                         }
                     });
                 });
-                ui.label(egui::RichText::new(info_line).weak().small());
+                if confirming {
+                    let note = if is_file {
+                        t(lang, "agents.delete_note_file")
+                    } else {
+                        t(lang, "agents.delete_note_config")
+                    };
+                    ui.label(egui::RichText::new(note).color(ERR_COLOR).small());
+                }
+                ui.label(egui::RichText::new(&info_line).weak().small());
                 ui.separator();
 
                 egui::Grid::new("agent_basic")
@@ -526,19 +746,21 @@ impl App {
                         opt_text(ui, &mut a.description, t(lang, "agents.description_hint"), 420.0);
                         ui.end_row();
 
-                        ui.label(t(lang, "agents.field.mode"));
+                        ui.label(t(lang, "agents.field.mode")).on_hover_text(t(lang, "agents.mode_hint"));
                         let mut mode = a.mode.clone().unwrap_or_else(|| "primary".into());
                         if !["primary", "subagent", "all"].contains(&mode.as_str()) {
                             mode = "primary".into();
                         }
                         egui::ComboBox::from_id_salt("agent_mode")
-                            .selected_text(&mode)
-                            .width(130.0)
+                            .selected_text(mode_label(lang, &mode))
+                            .width(230.0)
                             .show_ui(ui, |ui| {
                                 for m in ["primary", "subagent", "all"] {
-                                    ui.selectable_value(&mut mode, m.to_string(), m);
+                                    ui.selectable_value(&mut mode, m.to_string(), mode_label(lang, m));
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text(t(lang, "agents.mode_hint"));
                         a.mode = Some(mode);
                         ui.end_row();
 
@@ -561,67 +783,84 @@ impl App {
                             };
                         }
                         ui.end_row();
-
-                        ui.label(t(lang, "agents.field.color"));
-                        opt_text(ui, &mut a.color, "#ff6b6b", 140.0);
-                        ui.end_row();
-
-                        ui.label(t(lang, "agents.field.steps"));
-                        let mut steps_on = a.steps.is_some();
-                        let mut steps = a.steps.unwrap_or(8);
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut steps_on, "").changed() {
-                                a.steps = if steps_on { Some(steps) } else { None };
-                            }
-                            if ui
-                                .add_enabled(steps_on, egui::DragValue::new(&mut steps).range(1..=200))
-                                .changed()
-                                && steps_on
-                            {
-                                a.steps = Some(steps);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label(t(lang, "agents.field.hidden"));
-                        let mut hidden = a.hidden.unwrap_or(false);
-                        if ui
-                            .checkbox(&mut hidden, t(lang, "agents.hidden_hint"))
-                            .changed()
-                        {
-                            a.hidden = if hidden { Some(true) } else { None };
-                        }
-                        ui.end_row();
-
-                        ui.label(t(lang, "agents.field.disabled"));
-                        let mut disabled = a.disabled.unwrap_or(false);
-                        if ui
-                            .checkbox(&mut disabled, t(lang, "agents.disabled_hint"))
-                            .changed()
-                        {
-                            a.disabled = if disabled { Some(true) } else { None };
-                        }
-                        ui.end_row();
                     });
 
-                ui.add_space(8.0);
-                ui.label(if is_file {
-                    t(lang, "agents.system_file")
-                } else {
-                    t(lang, "agents.system")
-                });
-                opt_multiline(ui, &mut a.system, 7, t(lang, "agents.system_hint"));
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(t(lang, "agents.more"))
+                    .id_salt("agent_more")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new("agent_advanced")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(t(lang, "agents.field.color"));
+                                opt_text(ui, &mut a.color, "#ff6b6b", 140.0);
+                                ui.end_row();
 
-                ui.add_space(10.0);
-                ui.collapsing(t(lang, "agents.mcps"), |ui| {
+                                ui.label(t(lang, "agents.field.steps"));
+                                let mut steps_on = a.steps.is_some();
+                                let mut steps = a.steps.unwrap_or(8);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut steps_on, "").changed() {
+                                        a.steps = if steps_on { Some(steps) } else { None };
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            steps_on,
+                                            egui::DragValue::new(&mut steps).range(1..=200),
+                                        )
+                                        .changed()
+                                        && steps_on
+                                    {
+                                        a.steps = Some(steps);
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label(t(lang, "agents.field.hidden"));
+                                let mut hidden = a.hidden.unwrap_or(false);
+                                if ui
+                                    .checkbox(&mut hidden, t(lang, "agents.hidden_hint"))
+                                    .changed()
+                                {
+                                    a.hidden = if hidden { Some(true) } else { None };
+                                }
+                                ui.end_row();
+
+                                ui.label(t(lang, "agents.field.disabled"));
+                                let mut disabled = a.disabled.unwrap_or(false);
+                                if ui
+                                    .checkbox(&mut disabled, t(lang, "agents.disabled_hint"))
+                                    .changed()
+                                {
+                                    a.disabled = if disabled { Some(true) } else { None };
+                                }
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(format!(
+                    "{} ({})",
+                    t(lang, "agents.mcps"),
+                    servers.len()
+                ))
+                .id_salt("agent_mcps")
+                .default_open(true)
+                .show(ui, |ui| {
                     if servers.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "agents.mcps_empty")).weak());
                     }
                     for srv in &servers {
                         let action = model::mcp_action(srv);
                         let mut allowed = model::agent_can_use_mcp(&a, srv);
+                        let text = format!(
+                            "{srv}   ·   {}",
+                            f(lang, "agents.mcp_action", &[&action])
+                        );
                         if ui
-                            .checkbox(&mut allowed, format!("{srv}   (acción: {action})"))
+                            .checkbox(&mut allowed, text)
                             .on_hover_text(t(lang, "agents.mcp_hover"))
                             .changed()
                         {
@@ -635,7 +874,14 @@ impl App {
                     }
                 });
 
-                ui.collapsing(t(lang, "agents.skills"), |ui| {
+                egui::CollapsingHeader::new(format!(
+                    "{} ({})",
+                    t(lang, "agents.skills"),
+                    skill_list.len()
+                ))
+                .id_salt("agent_skills")
+                .default_open(false)
+                .show(ui, |ui| {
                     if skill_list.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "agents.skills_empty")).weak());
                     }
@@ -652,7 +898,14 @@ impl App {
                     ui.label(egui::RichText::new(t(lang, "agents.skills_hint")).weak().small());
                 });
 
-                ui.collapsing(t(lang, "agents.rules"), |ui| {
+                egui::CollapsingHeader::new(format!(
+                    "{} ({})",
+                    t(lang, "agents.rules"),
+                    a.permissions.len()
+                ))
+                .id_salt("agent_rules")
+                .default_open(false)
+                .show(ui, |ui| {
                     let rules = a.permissions.clone();
                     if rules.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "agents.rules_empty")).weak());
@@ -713,9 +966,13 @@ impl App {
                             let action = self.new_rule_action.trim().to_string();
                             let resource = self.new_rule_resource.trim().to_string();
                             if action.is_empty() || resource.is_empty() {
-                                self.status = t(lang, "agents.rule_err").into();
+                                self.set_status(StatusKind::Err, t(lang, "agents.rule_err"));
                             } else {
-                                a.permissions.push(Rule::new(action, resource, self.new_rule_effect.clone()));
+                                a.permissions.push(Rule::new(
+                                    action,
+                                    resource,
+                                    self.new_rule_effect.clone(),
+                                ));
                                 self.new_rule_action.clear();
                             }
                         }
@@ -727,6 +984,15 @@ impl App {
                     );
                 });
 
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(if is_file {
+                    t(lang, "agents.system_file")
+                } else {
+                    t(lang, "agents.system")
+                });
+                opt_multiline(ui, &mut a.system, 7, t(lang, "agents.system_hint"));
+
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(t(lang, "agents.subagents_hint"))
@@ -736,22 +1002,28 @@ impl App {
             });
 
             if delete_agent {
+                self.pending_delete = None;
                 match &key {
                     AgentKey::Config(id) => {
                         self.config.agents.remove(id);
-                        self.status = f(lang, "agents.deleted_config", &[id]);
+                        self.set_status(
+                            StatusKind::Info,
+                            f(lang, "agents.deleted_config", &[id]),
+                        );
                     }
                     AgentKey::File(p) => match fs::remove_file(p) {
-                        Ok(()) => {
-                            self.status = f(lang, "agents.file_deleted", &[&p.display().to_string()])
-                        }
-                        Err(e) => {
-                            self.status = f(
+                        Ok(()) => self.set_status(
+                            StatusKind::Ok,
+                            f(lang, "agents.file_deleted", &[&p.display().to_string()]),
+                        ),
+                        Err(e) => self.set_status(
+                            StatusKind::Err,
+                            f(
                                 lang,
                                 "err.write",
                                 &[&p.display().to_string(), &e.to_string()],
-                            )
-                        }
+                            ),
+                        ),
                     },
                 }
                 self.selected_agent = None;
@@ -760,6 +1032,10 @@ impl App {
                 self.commit_agent(&key, a);
             }
         });
+
+        if let Some((id, mode)) = add_builtin_center {
+            self.add_builtin_agent(id, mode);
+        }
     }
 
     fn mcps_tab(&mut self, ui: &mut egui::Ui) {
@@ -767,13 +1043,14 @@ impl App {
         self.sync_mcp_buffers();
         egui::SidePanel::left("mcp_side")
             .resizable(true)
-            .default_width(240.0)
+            .default_width(260.0)
             .show_inside(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.strong(t(lang, "mcp.title"));
                 ui.label(egui::RichText::new(t(lang, "mcp.store_hint")).weak().small());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                let list_h = (ui.available_height() - 110.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                     let names: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
                     if names.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "mcp.empty")).weak());
@@ -785,7 +1062,7 @@ impl App {
                         } else {
                             ""
                         };
-                        let label = format!("{name}  ({}){flag}", s.kind);
+                        let label = format!("{name}  ·  {}{flag}", mcp_kind_label(lang, &s.kind));
                         if ui
                             .selectable_label(self.selected_mcp.as_deref() == Some(name.as_str()), label)
                             .clicked()
@@ -800,31 +1077,26 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_mcp)
                             .hint_text(t(lang, "mcp.new_hint"))
-                            .desired_width(130.0),
+                            .desired_width(140.0),
                     );
                     if ui.button(t(lang, "common.add")).clicked() {
-                        let id = self.new_mcp.trim().to_string();
-                        if id.is_empty() {
-                            self.status = t(lang, "mcp.err_name").into();
-                        } else if id.contains(char::is_whitespace) {
-                            self.status = t(lang, "mcp.err_space").into();
-                        } else if self.config.mcp.servers.contains_key(&id) {
-                            self.status = f(lang, "mcp.err_exists", &[&id]);
-                        } else {
-                            self.config.mcp.servers.insert(id.clone(), McpServer::default());
-                            self.selected_mcp = Some(id.clone());
-                            self.mcp_loaded = None;
-                            self.new_mcp.clear();
-                            self.status = f(lang, "mcp.added", &[&id]);
-                        }
+                        self.add_mcp_from_input();
                     }
                 });
             });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(name) = self.selected_mcp.clone() else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(t(lang, "mcp.none_selected"));
+                let empty = self.config.mcp.servers.is_empty();
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    if empty {
+                        ui.heading(t(lang, "mcp.empty_title"));
+                        ui.add_space(6.0);
+                        ui.label(t(lang, "mcp.empty_body"));
+                    } else {
+                        ui.label(egui::RichText::new(t(lang, "mcp.none_selected")).weak());
+                    }
                 });
                 return;
             };
@@ -833,17 +1105,46 @@ impl App {
                 return;
             };
             let server_names: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
+            let users: Vec<String> = self
+                .agent_entries()
+                .iter()
+                .filter(|e| e.agent.disabled != Some(true) && model::agent_can_use_mcp(&e.agent, &name))
+                .map(|e| e.label.clone())
+                .collect();
+            let del_id = format!("mcp:{name}");
+            let confirming = self.pending_delete.as_deref() == Some(del_id.as_str());
             let mut delete_server = false;
 
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.heading(&name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(t(lang, "mcp.delete")).clicked() {
-                            delete_server = true;
+                        if confirming {
+                            if ui.button(t(lang, "common.cancel")).clicked() {
+                                self.pending_delete = None;
+                            }
+                            if ui
+                                .add(egui::Button::new(
+                                    egui::RichText::new(t(lang, "common.confirm_delete"))
+                                        .color(ERR_COLOR),
+                                ))
+                                .clicked()
+                            {
+                                delete_server = true;
+                            }
+                        } else if ui.button(t(lang, "mcp.delete")).clicked() {
+                            self.pending_delete = Some(del_id.clone());
                         }
                     });
                 });
+                if confirming {
+                    ui.label(
+                        egui::RichText::new(t(lang, "mcp.delete_note"))
+                            .color(ERR_COLOR)
+                            .small(),
+                    );
+                }
                 ui.separator();
 
                 egui::Grid::new("mcp_basic")
@@ -853,11 +1154,19 @@ impl App {
                         ui.label(t(lang, "mcp.field.type"));
                         let mut kind = s.kind.clone();
                         egui::ComboBox::from_id_salt("mcp_kind")
-                            .selected_text(&kind)
-                            .width(130.0)
+                            .selected_text(mcp_kind_label(lang, &kind))
+                            .width(230.0)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut kind, "local".to_string(), "local");
-                                ui.selectable_value(&mut kind, "remote".to_string(), "remote");
+                                ui.selectable_value(
+                                    &mut kind,
+                                    "local".to_string(),
+                                    mcp_kind_label(lang, "local"),
+                                );
+                                ui.selectable_value(
+                                    &mut kind,
+                                    "remote".to_string(),
+                                    mcp_kind_label(lang, "remote"),
+                                );
                             });
                         if kind != s.kind {
                             if kind == "remote" {
@@ -941,28 +1250,46 @@ impl App {
                             s.disabled = if disabled { Some(true) } else { None };
                         }
                         ui.end_row();
+                    });
 
-                        ui.label(t(lang, "mcp.field.codemode"));
-                        opt_bool_combo(ui, "mcp_codemode", &mut s.codemode, lang);
-                        ui.end_row();
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(t(lang, "mcp.advanced"))
+                    .id_salt("mcp_advanced")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new("mcp_advanced_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(t(lang, "mcp.field.codemode"));
+                                opt_bool_combo(ui, "mcp_codemode", &mut s.codemode, lang);
+                                ui.end_row();
 
-                        ui.label(t(lang, "mcp.field.pool"));
-                        opt_bool_combo(ui, "mcp_pool", &mut s.pool, lang);
-                        ui.end_row();
+                                ui.label(t(lang, "mcp.field.pool"));
+                                opt_bool_combo(ui, "mcp_pool", &mut s.pool, lang);
+                                ui.end_row();
 
-                        ui.label(t(lang, "mcp.field.protocol"));
-                        opt_str_combo(
-                            ui,
-                            "mcp_protocol",
-                            &mut s.protocol,
-                            &["auto", "legacy", "2026-07-28"],
-                            lang,
-                        );
-                        ui.end_row();
+                                ui.label(t(lang, "mcp.field.protocol"));
+                                opt_str_combo(
+                                    ui,
+                                    "mcp_protocol",
+                                    &mut s.protocol,
+                                    &["auto", "legacy", "2026-07-28"],
+                                    lang,
+                                );
+                                ui.end_row();
+                            });
                     });
 
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(t(lang, "mcp.usage")).strong());
+                if users.is_empty() {
+                    ui.label(egui::RichText::new(t(lang, "mcp.used_by_none")).weak().small());
+                } else {
+                    ui.label(
+                        egui::RichText::new(f(lang, "mcp.used_by", &[&users.join(", ")])).small(),
+                    );
+                }
                 if server_names.len() > 1 || self.config.agents.is_empty() {
                     ui.label(egui::RichText::new(t(lang, "mcp.usage_hint")).weak().small());
                 }
@@ -970,10 +1297,11 @@ impl App {
             });
 
             if delete_server {
+                self.pending_delete = None;
                 self.config.mcp.servers.remove(&name);
                 self.selected_mcp = None;
                 self.mcp_loaded = None;
-                self.status = f(lang, "mcp.deleted", &[&name]);
+                self.set_status(StatusKind::Info, f(lang, "mcp.deleted", &[&name]));
             } else if self.config.mcp.servers.contains_key(&name) {
                 self.config.mcp.servers.insert(name, s);
             }
@@ -987,11 +1315,12 @@ impl App {
             .resizable(true)
             .default_width(300.0)
             .show_inside(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.strong(t(lang, "skills.title"));
                 ui.label(egui::RichText::new(t(lang, "skills.search_hint")).weak().small());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                let list_h = (ui.available_height() - 190.0).max(120.0);
+                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                     if self.skills.is_empty() {
                         ui.label(egui::RichText::new(t(lang, "skills.empty")).weak());
                     }
@@ -1006,46 +1335,12 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.strong(t(lang, "skills.sources"));
-                let mut remove_idx = None;
-                for (i, src) in self.config.skills.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(src);
-                        if ui.small_button(t(lang, "skills.remove")).clicked() {
-                            remove_idx = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove_idx {
-                    self.config.skills.remove(i);
-                    refresh = true;
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_source)
-                            .hint_text(t(lang, "skills.source_hint"))
-                            .desired_width(190.0),
-                    );
-                    if ui.button(t(lang, "skills.add")).clicked() {
-                        let src = self.new_source.trim().to_string();
-                        if src.is_empty() {
-                            self.status = t(lang, "skills.src_err").into();
-                        } else if self.config.skills.contains(&src) {
-                            self.status = t(lang, "skills.src_exists").into();
-                        } else {
-                            self.config.skills.push(src);
-                            self.new_source.clear();
-                            refresh = true;
-                        }
-                    }
-                });
-                ui.separator();
                 ui.strong(t(lang, "skills.create"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_skill_id)
                             .hint_text(t(lang, "skills.create_hint"))
-                            .desired_width(130.0),
+                            .desired_width(140.0),
                     );
                     if ui.button(t(lang, "skills.create_btn")).clicked() {
                         let id = self.new_skill_id.trim().to_string();
@@ -1056,17 +1351,58 @@ impl App {
                         };
                         match skills::create_skill(&self.base_dir, &id, &doc, true, lang) {
                             Ok(path) => {
-                                self.status = f(lang, "skills.created", &[&path.display().to_string()]);
+                                self.set_status(
+                                    StatusKind::Ok,
+                                    f(lang, "skills.created", &[&path.display().to_string()]),
+                                );
                                 self.new_skill_id.clear();
                                 self.selected_skill = Some(id);
                                 self.skill_loaded = None;
                                 refresh = true;
                             }
-                            Err(e) => self.status = e,
+                            Err(e) => self.set_status(StatusKind::Err, e),
                         }
                     }
                 });
                 ui.label(egui::RichText::new(t(lang, "skills.create_path")).weak().small());
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(egui::RichText::new(t(lang, "skills.sources")).weak())
+                    .id_salt("skill_sources")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut remove_idx = None;
+                        for (i, src) in self.config.skills.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(src);
+                                if ui.small_button(t(lang, "skills.remove")).clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.config.skills.remove(i);
+                            refresh = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_source)
+                                    .hint_text(t(lang, "skills.source_hint"))
+                                    .desired_width(190.0),
+                            );
+                            if ui.button(t(lang, "skills.add")).clicked() {
+                                let src = self.new_source.trim().to_string();
+                                if src.is_empty() {
+                                    self.set_status(StatusKind::Err, t(lang, "skills.src_err"));
+                                } else if self.config.skills.contains(&src) {
+                                    self.set_status(StatusKind::Err, t(lang, "skills.src_exists"));
+                                } else {
+                                    self.config.skills.push(src);
+                                    self.new_source.clear();
+                                    refresh = true;
+                                }
+                            }
+                        });
+                    });
             });
 
         if refresh {
@@ -1075,8 +1411,16 @@ impl App {
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(id) = self.selected_skill.clone() else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(t(lang, "skills.none_selected"));
+                let empty = self.skills.is_empty();
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    if empty {
+                        ui.heading(t(lang, "skills.empty_title"));
+                        ui.add_space(6.0);
+                        ui.label(t(lang, "skills.empty_body"));
+                    } else {
+                        ui.label(egui::RichText::new(t(lang, "skills.none_selected")).weak());
+                    }
                 });
                 return;
             };
@@ -1092,13 +1436,14 @@ impl App {
                     }
                     Err(e) => {
                         self.skill_doc = SkillDoc::default();
-                        self.status = e;
+                        self.set_status(StatusKind::Err, e);
                     }
                 }
                 self.skill_loaded = Some(info.path.clone());
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(4.0);
                 ui.heading(format!("{}  ({})", info.id, info.source));
                 ui.label(
                     egui::RichText::new(format!("ID: {}  ·  {}", info.id, info.path.display()))
@@ -1131,20 +1476,25 @@ impl App {
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.add_space(8.0);
-                if ui.button(t(lang, "skills.save")).clicked() {
+                if ui
+                    .add(egui::Button::new(
+                        egui::RichText::new(t(lang, "skills.save")).strong(),
+                    ))
+                    .clicked()
+                {
                     let text = skills::render_skill(&self.skill_doc, self.skill_autoinvoke);
                     match fs::write(&info.path, text) {
                         Ok(()) => {
-                            self.status = f(lang, "skills.saved", &[&info.path.display().to_string()]);
+                            self.set_status(
+                                StatusKind::Ok,
+                                f(lang, "skills.saved", &[&info.path.display().to_string()]),
+                            );
                             self.skill_loaded = None;
                         }
-                        Err(e) => {
-                            self.status = f(
-                                lang,
-                                "skills.save_err",
-                                &[&e.to_string()],
-                            )
-                        }
+                        Err(e) => self.set_status(
+                            StatusKind::Err,
+                            f(lang, "skills.save_err", &[&e.to_string()]),
+                        ),
                     }
                 }
                 ui.add_space(6.0);
@@ -1164,10 +1514,19 @@ impl App {
         }
 
         egui::ScrollArea::both().show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.strong(t(lang, "sub.title"));
-            ui.label(egui::RichText::new(t(lang, "sub.hint")).weak().small());
             ui.add_space(8.0);
+            ui.label(egui::RichText::new(t(lang, "sub.title")).strong().size(18.0));
+            ui.label(egui::RichText::new(t(lang, "sub.short_hint")).weak().small());
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(egui::RichText::new(t(lang, "sub.how")).weak().small())
+                .id_salt("sub_how")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(t(lang, "sub.hint")).weak().small());
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(t(lang, "sub.tip")).weak().small());
+                });
+            ui.add_space(12.0);
 
             if entries.is_empty() {
                 ui.label(t(lang, "sub.empty"));
@@ -1222,25 +1581,42 @@ impl App {
             for (key, a) in commits {
                 self.commit_agent(&key, a);
             }
-
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new(t(lang, "sub.tip")).weak().small());
         });
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            self.save_current();
+        }
         self.top_bar(ctx);
         let lang = self.lang;
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Agents, t(lang, "tab.agents"));
-                ui.selectable_value(&mut self.tab, Tab::Mcps, t(lang, "tab.mcps"));
-                ui.selectable_value(&mut self.tab, Tab::Skills, t(lang, "tab.skills"));
-                ui.selectable_value(&mut self.tab, Tab::Subagents, t(lang, "tab.subagents"));
+                for (tab, label) in [
+                    (Tab::Agents, "tab.agents"),
+                    (Tab::Mcps, "tab.mcps"),
+                    (Tab::Skills, "tab.skills"),
+                    (Tab::Subagents, "tab.subagents"),
+                ] {
+                    let selected = self.tab == tab;
+                    let text = egui::RichText::new(t(lang, label)).size(15.0);
+                    let text = if selected { text.strong() } else { text };
+                    if ui.selectable_label(selected, text).clicked() {
+                        self.tab = tab;
+                    }
+                }
             });
+            ui.add_space(2.0);
+            let hint = match self.tab {
+                Tab::Agents => "tab.agents_hint",
+                Tab::Mcps => "tab.mcps_hint",
+                Tab::Skills => "tab.skills_hint",
+                Tab::Subagents => "tab.subagents_hint",
+            };
+            ui.label(egui::RichText::new(t(lang, hint)).weak().small());
             ui.add_space(4.0);
         });
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
