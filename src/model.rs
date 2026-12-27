@@ -223,8 +223,7 @@ impl Config {
         }
     }
 
-    /// Text that `save` will write for this configuration, keeping JSONC comments of
-    /// top-level keys that did not change.
+    /// Preserve existing JSONC tokens when editing nested values.
     pub fn render(&self, lang: Lang) -> Result<String, String> {
         let value =
             serde_json::to_value(self).map_err(|e| f(lang, "err.serialize", &[&e.to_string()]))?;
@@ -236,6 +235,12 @@ impl Config {
         let mut text = serde_json::to_string_pretty(&value)
             .map_err(|e| f(lang, "err.serialize", &[&e.to_string()]))?;
         text.push('\n');
+        if let Some(raw) = &self.disk_raw
+            && strip_jsonc(raw).trim().is_empty()
+            && !raw.is_empty()
+        {
+            return Ok(format!("{raw}\n{text}"));
+        }
         Ok(text)
     }
 
@@ -330,146 +335,137 @@ impl Config {
                 ));
             }
         }
+        static SCHEMA: std::sync::LazyLock<jsonschema::Validator> =
+            std::sync::LazyLock::new(|| {
+                let schema: Value = serde_json::from_str(include_str!("opencode.schema.json"))
+                    .expect("OpenCode schema");
+                jsonschema::options()
+                    .with_resource(
+                        "https://models.dev/model-schema.json",
+                        jsonschema::Resource::from_contents(
+                            serde_json::from_str(include_str!("model.schema.json")).unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .build(&schema)
+                    .expect("valid OpenCode schema")
+            });
+        if let Ok(value) = serde_json::to_value(self) {
+            for error in SCHEMA.iter_errors(&value) {
+                out.push((error.instance_path.to_string(), error.to_string()));
+            }
+        }
         out
     }
 }
 
-/// Update an original JSONC text with the values of `new_value`, keeping the raw text
-/// (including comments and formatting) of every top-level key whose value did not change.
-/// Returns `None` when the original text cannot be parsed as a top-level object.
 pub fn merge_jsonc(original: &str, new_value: &Value) -> Option<String> {
-    let new_obj = new_value.as_object()?;
-    let brace = find_first_brace(original)?;
-    struct Entry {
-        key: String,
-        leading: String,
-        raw: String,
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut pos = brace + 1;
-    let tail: String;
-    loop {
-        let lead_start = pos;
-        pos = skip_trivia(original, pos)?;
-        if pos >= original.len() {
-            return None;
-        }
-        if original[pos..].starts_with('}') {
-            tail = original[pos..].to_string();
-            break;
-        }
-        if !original[pos..].starts_with('"') {
-            return None;
-        }
-        let key_start = pos;
-        let key_end = scan_string(original, pos)?;
-        let key: String = serde_json::from_str(&original[key_start..key_end]).ok()?;
-        pos = skip_trivia(original, key_end)?;
-        if !original[pos..].starts_with(':') {
-            return None;
-        }
-        pos = skip_trivia(original, pos + 1)?;
-        let val_start = pos;
-        let val_end = scan_value(original, val_start)?;
-        entries.push(Entry {
-            key,
-            leading: original[lead_start..key_start].to_string(),
-            raw: original[key_start..val_end].to_string(),
-        });
-        pos = skip_trivia(original, val_end)?;
-        if original[pos..].starts_with(',') {
-            pos += 1;
-        } else if original[pos..].starts_with('}') {
-            tail = original[pos..].to_string();
-            break;
-        } else {
-            return None;
-        }
-    }
-    let indent = entries
-        .first()
-        .and_then(|e| e.leading.rsplit('\n').next())
-        .filter(|s| !s.trim().is_empty() && s.chars().all(|c| c == ' ' || c == '\t'))
-        .unwrap_or("  ")
-        .to_string();
-    let default_leading = format!("\n{indent}");
-    let mut parts: Vec<String> = Vec::new();
-    for (key, value) in new_obj {
-        let original_entry = entries.iter().find(|e| &e.key == key).filter(|e| {
-            entry_value(&e.raw)
-                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                .as_ref()
-                == Some(value)
-        });
-        if let Some(e) = original_entry {
-            parts.push(format!("{}{}", e.leading, e.raw));
-        } else {
-            let leading = entries
-                .iter()
-                .find(|e| &e.key == key)
-                .map(|e| e.leading.clone())
-                .unwrap_or_else(|| default_leading.clone());
-            let key_json = serde_json::to_string(key).ok()?;
-            let pretty = serde_json::to_string_pretty(value).ok()?;
-            let mut indented = pretty
-                .lines()
-                .enumerate()
-                .map(|(i, l)| {
-                    if i == 0 {
-                        l.to_string()
-                    } else {
-                        format!("{indent}{l}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            indented = format!("{key_json}: {indented}");
-            parts.push(format!("{leading}{indented}"));
-        }
-    }
-    let mut out = String::new();
-    out.push_str(&original[..=brace]);
-    out.push_str(&parts.join(","));
-    if !parts.is_empty() && !tail.starts_with('\n') && !tail.starts_with("\r") {
-        out.push('\n');
-    }
-    out.push_str(&tail);
-    Some(out)
+    let start = skip_trivia(original, 0)?;
+    let (body, end) = rewrite_value(original, start, Some(new_value))?;
+    let result = format!("{}{}{}", &original[..start], body, &original[end..]);
+    let parsed: Value = serde_json::from_str(&strip_jsonc(&result)).ok()?;
+    (parsed == *new_value).then_some(result)
 }
 
-/// Raw JSON value text after the key of a top-level entry.
-fn entry_value(raw: &str) -> Option<String> {
-    let after_key = scan_string(raw, 0)?;
-    let colon = raw[after_key..].find(':')? + after_key;
-    Some(raw[colon + 1..].to_string())
-}
-
-fn find_first_brace(s: &str) -> Option<usize> {
+// Copy trivia and untouched tokens verbatim, replacing only changed values.
+fn rewrite_value(s: &str, start: usize, new: Option<&Value>) -> Option<(String, usize)> {
     let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = scan_string(s, i)?,
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
+    let first = *bytes.get(start)?;
+    let object = first == b'{';
+    if !object && first != b'[' {
+        let end = if first == b'"' {
+            scan_string(s, start)?
+        } else {
+            start + s[start..].find([',', '}', ']', '/', ' ', '\r', '\n', '\t'])?
+        };
+        let raw = &s[start..end];
+        let text = match new {
+            Some(v) if serde_json::from_str::<Value>(raw).ok().as_ref() == Some(v) => {
+                raw.to_owned()
             }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b'{' => return Some(i),
-            _ => i += 1,
-        }
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        return Some((text, end));
     }
-    None
+    let close = if object { b'}' } else { b']' };
+    let mut pos = start + 1;
+    let mut out = String::from(first as char);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut index = 0;
+    let mut kept = false;
+    let mut comma = false;
+    let mut last_separator = None;
+    let mut removed_tail = false;
+    loop {
+        let token = skip_trivia(s, pos)?;
+        out.push_str(&s[pos..token]);
+        if *bytes.get(token)? == close {
+            pos = token;
+            break;
+        }
+        let (value_start, child) = if object {
+            let end = scan_string(s, token)?;
+            let key: String = serde_json::from_str(&s[token..end]).ok()?;
+            let colon = skip_trivia(s, end)?;
+            if *bytes.get(colon)? != b':' {
+                return None;
+            }
+            let child = new.and_then(|v| v.get(&key));
+            seen.insert(key);
+            (skip_trivia(s, colon + 1)?, child)
+        } else {
+            (token, new.and_then(|v| v.get(index)))
+        };
+        let (text, end) = rewrite_value(s, value_start, child)?;
+        let sep = skip_trivia(s, end)?;
+        let has_comma = *bytes.get(sep)? == b',';
+        removed_tail = child.is_none();
+        if child.is_some() {
+            out.push_str(&s[token..value_start]);
+            out.push_str(&text);
+            kept = true;
+            comma = has_comma;
+        }
+        out.push_str(&s[end..sep]);
+        if has_comma && child.is_some() {
+            last_separator = Some(out.len());
+            out.push(',')
+        }
+        pos = sep + usize::from(has_comma);
+        index += 1;
+    }
+    let mut additions = Vec::new();
+    match new {
+        Some(Value::Object(map)) if object => {
+            for (key, value) in map {
+                if !seen.contains(key) {
+                    additions.push(format!("{}: {}", serde_json::to_string(key).ok()?, value));
+                }
+            }
+        }
+        Some(Value::Array(items)) if !object => {
+            additions.extend(items.iter().skip(index).map(Value::to_string))
+        }
+        Some(v) => return Some((v.to_string(), pos + 1)),
+        None => return Some((String::new(), pos + 1)),
+    }
+    if additions.is_empty()
+        && removed_tail
+        && let Some(i) = last_separator
+    {
+        out.remove(i);
+    }
+    if !additions.is_empty() {
+        if kept && !comma {
+            out.push(',')
+        }
+        out.push_str(&additions.join(", "));
+    }
+    out.push(close as char);
+    Some((out, pos + 1))
 }
 
-/// Index after the closing quote of the JSON string that starts at `start`.
 fn scan_string(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'"') {
@@ -517,36 +513,6 @@ fn skip_trivia(s: &str, mut pos: usize) -> Option<usize> {
         }
         return Some(pos);
     }
-}
-
-/// End index (exclusive) of the JSON value that starts at `pos`.
-fn scan_value(s: &str, pos: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = pos;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = scan_string(s, i)?,
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                if depth == 0 {
-                    return Some(i);
-                }
-                depth -= 1;
-                i += 1;
-            }
-            b',' if depth == 0 => return Some(i),
-            b'/' if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
-                i = skip_trivia(s, i)?;
-            }
-            _ => i += 1,
-        }
-        // Only tolerate trivia directly outside a nested structure.
-    }
-    None
 }
 
 /// Line diff between two texts: unchanged lines start with two spaces, removed with `- `,
@@ -658,15 +624,10 @@ pub fn strip_jsonc(input: &str) -> String {
             i = (i + 2).min(chars.len());
             continue;
         }
-        if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1;
-                continue;
-            }
+        if matches!(c, '}' | ']')
+            && let Some(prefix) = out.trim_end().strip_suffix(',')
+        {
+            out.truncate(prefix.len());
         }
         out.push(c);
         i += 1;
@@ -854,6 +815,36 @@ pub fn format_kv(map: &BTreeMap<String, String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_last_key_keeps_strict_json() {
+        let value = serde_json::json!({"a":[1]});
+        let text = merge_jsonc(r#"{"a":[1,2],"b":true}"#, &value).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn preserves_nested_jsonc() {
+        let old = "{\r\n  \"z\": { /*nested*/ \"x\": 1, \"list\": [true, // item\r\n 2,], }, \"a\": 4 // end\r\n}";
+        let new = serde_json::json!({"z":{"x":3,"list":[true,5]},"a":4});
+        assert_eq!(
+            merge_jsonc(old, &new).unwrap(),
+            old.replace(": 1,", ": 3,").replace(" 2,", " 5,")
+        );
+        let changed = serde_json::json!({"z":{"list":[false],"added":1}});
+        assert!(merge_jsonc(old, &changed).unwrap().contains("// item"));
+    }
+
+    #[test]
+    fn checks_official_schema() {
+        let mut cfg = Config::new();
+        cfg.extra.insert("shell".into(), Value::Bool(true));
+        assert!(
+            cfg.validate(Lang::all()[0])
+                .iter()
+                .any(|(path, _)| path == "/shell")
+        );
+    }
 
     #[test]
     fn strips_comments_and_trailing_commas() {

@@ -40,6 +40,7 @@ pub(super) enum PendingChange {
     Load(PathBuf),
     SelectSkill(String),
     CreateSkill(String),
+    Restore(String),
     Close,
 }
 
@@ -59,8 +60,9 @@ pub(super) enum ConflictKind {
 /// External change found while saving: disk version and editor version.
 #[derive(Clone)]
 pub(super) struct Conflict {
+    path: PathBuf,
     pub(super) kind: ConflictKind,
-    pub(super) disk: String,
+    pub(super) disk: Option<String>,
     pub(super) editor: String,
 }
 
@@ -117,8 +119,9 @@ pub struct App {
     save_preview: Option<String>,
     // External change that must be confirmed before writing.
     conflict: Option<Conflict>,
-    force_config_save: bool,
-    force_skill_save: bool,
+    after_save: Option<PendingChange>,
+    skill_only: bool,
+    restore_preview: Option<(Option<String>, String)>,
     // Schema check results, refreshed only when the configuration or language changes.
     validated_config: Config,
     validated_lang: Lang,
@@ -277,6 +280,10 @@ impl App {
 
         let lang = Lang::from_system();
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::from_dir(base_dir, lang)
+    }
+
+    fn from_dir(base_dir: PathBuf, lang: Lang) -> Self {
         let (path, config, status, status_kind, loaded_path) =
             if base_dir.join("opencode.jsonc").exists() {
                 let p = base_dir.join("opencode.jsonc");
@@ -350,8 +357,9 @@ impl App {
             pending_change: None,
             save_preview: None,
             conflict: None,
-            force_config_save: false,
-            force_skill_save: false,
+            after_save: None,
+            skill_only: false,
+            restore_preview: None,
             validated_config: Config::default(),
             validated_lang: lang,
             validation_issues: Vec::new(),
@@ -377,11 +385,12 @@ impl App {
 
     fn apply_change(&mut self, change: PendingChange) {
         match change {
-            PendingChange::Load(p) => self.load_path(p),
+            PendingChange::Load(p) => self.load_path(p, false),
             PendingChange::SelectSkill(id) => {
                 self.skill_edit.selected = Some(id);
             }
             PendingChange::CreateSkill(id) => self.create_skill_now(&id),
+            PendingChange::Restore(text) => self.preview_restore(text),
             PendingChange::Close => {}
         }
     }
@@ -413,17 +422,7 @@ impl App {
         match decision {
             Some(1) => {
                 self.pending_change = None;
-                if self.save_all() {
-                    // After a successful write, apply the pending action.
-                    match change {
-                        PendingChange::Close => {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        other => self.apply_change(other),
-                    }
-                }
-                // If the save fails, the editor stays open with the changes and the action is cancelled.
-                // (conflict dialogs are shown by `conflict_dialog` in the next frame)
+                self.request_save(false, Some(change));
             }
             Some(2) => {
                 self.pending_change = None;
@@ -437,6 +436,18 @@ impl App {
             }
             Some(3) => self.pending_change = None,
             _ => {}
+        }
+    }
+
+    fn finish_save(&mut self, ctx: &egui::Context, approval: Option<&Conflict>) {
+        if !self.save_all(approval) {
+            return;
+        }
+        if let Some(change) = self.after_save.take() {
+            match change {
+                PendingChange::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                other => self.apply_change(other),
+            }
         }
     }
 
@@ -473,9 +484,17 @@ impl App {
         match decision {
             Some(1) => {
                 self.save_preview = None;
-                self.save_all();
+                if let Some((expected, text)) = self.restore_preview.take() {
+                    self.restore_loaded_backup(expected, text);
+                } else {
+                    self.finish_save(ctx, None);
+                }
             }
-            Some(2) => self.save_preview = None,
+            Some(2) => {
+                self.save_preview = None;
+                self.after_save = None;
+                self.restore_preview = None;
+            }
             _ => {}
         }
     }
@@ -500,7 +519,14 @@ impl App {
                     .show(&mut cols[0], |ui| {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&conflict.disk).monospace().small(),
+                                egui::RichText::new(
+                                    conflict
+                                        .disk
+                                        .as_deref()
+                                        .unwrap_or(t(lang, "conflict.deleted")),
+                                )
+                                .monospace()
+                                .small(),
                             )
                             .wrap_mode(egui::TextWrapMode::Extend),
                         );
@@ -534,23 +560,14 @@ impl App {
         match decision {
             Some(1) => {
                 self.conflict = None;
-                match conflict.kind {
-                    ConflictKind::Config => {
-                        self.config.disk_raw = Some(conflict.disk);
-                        self.force_config_save = true;
-                    }
-                    ConflictKind::Skill => {
-                        self.force_skill_save = true;
-                    }
-                }
-                self.save_all();
+                self.finish_save(ctx, Some(&conflict));
             }
             Some(2) => {
                 self.conflict = None;
                 match conflict.kind {
                     ConflictKind::Config => {
                         if let Some(p) = self.loaded_path.clone() {
-                            self.load_path(p);
+                            self.load_path(p, true);
                         }
                     }
                     ConflictKind::Skill => self.reload_current_skill(),
@@ -725,27 +742,40 @@ impl App {
             self.request_change(PendingChange::Load(p));
         }
         if save_now {
-            self.request_save();
+            self.request_save(false, None);
         }
         if let Some(b) = restore_backup {
-            self.conflict = None;
-            self.save_preview = None;
-            self.restore_loaded_backup(&b);
+            match Config::load(&b, self.lang) {
+                Ok(cfg) => {
+                    if let Some(raw) = cfg.disk_raw {
+                        self.request_change(PendingChange::Restore(raw));
+                    } else {
+                        self.set_status(StatusKind::Err, t(self.lang, "conflict.deleted"));
+                    }
+                }
+                Err(e) => self.set_status(StatusKind::Err, e),
+            }
         }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.has_unsaved()
-            && self.pending_change.is_none()
-        {
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_change = Some(PendingChange::Close);
+            if self.pending_change.is_none()
+                && self.save_preview.is_none()
+                && self.conflict.is_none()
+            {
+                self.pending_change = Some(PendingChange::Close);
+            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.request_save();
+        if self.pending_change.is_none()
+            && self.save_preview.is_none()
+            && self.conflict.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+        {
+            self.request_save(false, None);
         }
         if self.lang != self.validated_lang || self.config != self.validated_config {
             self.validated_lang = self.lang;
@@ -797,6 +827,50 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use crate::model::{Agent, McpServer};
+
+    #[test]
+    fn pending_edits_and_conflicts_are_scoped() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("occ-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.json");
+        fs::write(&path, "{}").unwrap();
+        let mut app = App::from_dir(dir.clone(), Lang::all()[0]);
+        app.config.default_agent = Some("build".into());
+        app.skill_edit.loaded = Some(dir.join("SKILL.md"));
+        app.skill_edit.saved = Some((SkillDoc::default(), true));
+        app.skill_edit.doc.body = "draft".into();
+        app.skill_edit.disk_raw = Some("old".into());
+        app.request_change(PendingChange::Restore("{}".into()));
+        assert!(matches!(
+            app.pending_change.take(),
+            Some(PendingChange::Restore(_))
+        ));
+        app.request_save(true, None);
+        assert!(!app.save_preview.take().unwrap().contains("opencode.json"));
+        assert!(!app.save_all(None));
+        let conflict = app.conflict.take().unwrap();
+        assert!(conflict.kind == ConflictKind::Skill && conflict.disk.is_none());
+        app.request_save(false, Some(PendingChange::Close));
+        assert!(app.save_preview.take().unwrap().contains("opencode.json"));
+        fs::remove_file(&path).unwrap();
+        assert!(!app.save_all(None));
+        let approval = app.conflict.take().unwrap();
+        assert!(approval.kind == ConflictKind::Config && approval.disk.is_none());
+        fs::write(&path, "{ }").unwrap();
+        assert!(!app.save_all(Some(&approval)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ }");
+        app.load_path(path.clone(), true);
+        assert!(app.skill_dirty());
+        assert_eq!(app.skill_edit.doc.body, "draft");
+        app.preview_restore("{}".into());
+        let (expected, text) = app.restore_preview.take().unwrap();
+        fs::write(&path, "{  }").unwrap();
+        app.restore_loaded_backup(expected, text);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{  }");
+        assert!(app.restore_preview.is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rule_action_options_include_wildcard_builtins_and_mcp_once() {

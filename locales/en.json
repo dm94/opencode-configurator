@@ -186,6 +186,7 @@
   "confirm.save_diff_title": "Review changes before saving",
   "confirm.save_diff_body": "These changes will be written to disk:",
   "confirm.save_confirm": "Save",
+  "conflict.deleted": "File deleted from disk",
   "conflict.title": "File changed on disk",
   "conflict.body": "The file changed outside the app since it was loaded. Compare both versions before you continue:",
   "conflict.disk": "On disk",

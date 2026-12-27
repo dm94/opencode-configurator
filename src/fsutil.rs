@@ -148,12 +148,16 @@ pub fn list_backups(path: &Path) -> Vec<PathBuf> {
 /// Keeps at most `MAX_BACKUPS - 1` older backups. Backups are stored in `.opencode-backups`
 /// next to the file with owner-only access (0700/0600 on Unix).
 pub fn backup_file(path: &Path, lang: Lang) -> Result<Option<PathBuf>, String> {
-    if !path.is_file() {
-        return Ok(None);
-    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
-        Err(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(f(
+                lang,
+                "err.read",
+                &[&path.display().to_string(), &e.to_string()],
+            ));
+        }
     };
     let dir = backup_dir(path);
     fs::create_dir_all(&dir).map_err(|e| {
@@ -165,12 +169,12 @@ pub fn backup_file(path: &Path, lang: Lang) -> Result<Option<PathBuf>, String> {
     })?;
     #[cfg(unix)]
     set_mode(&dir, 0o700);
-    let millis = SystemTime::now()
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     let name = file_name(path);
-    let backup = dir.join(format!("{name}.{millis:013}.bak"));
+    let backup = dir.join(format!("{name}.{nanos:019}.bak"));
     fs::write(&backup, &bytes).map_err(|e| {
         f(
             lang,
@@ -188,16 +192,9 @@ pub fn backup_file(path: &Path, lang: Lang) -> Result<Option<PathBuf>, String> {
 }
 
 /// Replace `target` with the content of `backup`, keeping a backup of the current content.
-pub fn restore_backup(backup: &Path, target: &Path, lang: Lang) -> Result<(), String> {
-    let text = fs::read_to_string(backup).map_err(|e| {
-        f(
-            lang,
-            "err.read",
-            &[&backup.display().to_string(), &e.to_string()],
-        )
-    })?;
+pub fn restore_backup(text: &str, target: &Path, lang: Lang) -> Result<(), String> {
     backup_file(target, lang)?;
-    atomic_write(target, &text, lang)
+    atomic_write(target, text, lang)
 }
 
 #[cfg(test)]
@@ -254,7 +251,7 @@ mod tests {
         // Restore the oldest kept backup and keep a backup of the current content.
         let oldest = backups.last().unwrap().clone();
         let expected = fs::read_to_string(&oldest).unwrap();
-        restore_backup(&oldest, &path, lang).unwrap();
+        restore_backup(&fs::read_to_string(&oldest).unwrap(), &path, lang).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         assert_eq!(list_backups(&path).len(), MAX_BACKUPS);
         let _ = fs::remove_dir_all(&dir);
@@ -269,6 +266,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn backup_read_failure_is_not_a_missing_file() {
+        let dir = temp_dir("read-error");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(backup_file(&dir, Lang::all()[0]).is_err());
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn failed_replace_keeps_original() {
         let dir = temp_dir("fail");

@@ -186,6 +186,7 @@
   "confirm.save_diff_title": "Revisa los cambios antes de guardar",
   "confirm.save_diff_body": "Estos cambios se escribirán en el disco:",
   "confirm.save_confirm": "Guardar",
+  "conflict.deleted": "Archivo eliminado del disco",
   "conflict.title": "El archivo cambió en el disco",
   "conflict.body": "El archivo cambió fuera de la aplicación desde que se cargó. Compara las dos versiones antes de continuar:",
   "conflict.disk": "En disco",

@@ -45,7 +45,7 @@ impl App {
         }
     }
 
-    pub(super) fn load_path(&mut self, path: PathBuf) {
+    pub(super) fn load_path(&mut self, path: PathBuf, keep_skill: bool) {
         match Config::load(&path, self.lang) {
             Ok(config) => {
                 self.saved_config = config.clone();
@@ -58,12 +58,16 @@ impl App {
                 self.agent_edit.selected = None;
                 self.mcp_edit.selected = None;
                 self.mcp_edit.loaded = None;
-                self.skill_edit.selected = None;
-                self.skill_edit.loaded = None;
-                self.skill_edit.saved = None;
-                self.skill_edit.disk_raw = None;
+                if !keep_skill {
+                    self.skill_edit.selected = None;
+                    self.skill_edit.loaded = None;
+                    self.skill_edit.saved = None;
+                    self.skill_edit.disk_raw = None;
+                }
                 self.refresh_agents();
-                self.refresh_skills();
+                if !keep_skill {
+                    self.refresh_skills();
+                }
             }
             Err(e) => {
                 // Keep the previous config and loaded path. The failed file is never written to.
@@ -73,16 +77,27 @@ impl App {
     }
 
     /// Ask before writing: shows the differences between disk and the new content.
-    pub(super) fn request_save(&mut self) {
+    pub(super) fn request_save(&mut self, skill_only: bool, after: Option<super::PendingChange>) {
+        self.skill_only = skill_only;
+        self.after_save = after;
+        if !skill_only && self.is_dirty() && self.loaded_path.is_none() {
+            self.set_status(
+                StatusKind::Err,
+                crate::i18n::t(self.lang, "status.save_blocked"),
+            );
+            return;
+        }
         if !self.has_unsaved() {
             return;
         }
         let mut diff = String::new();
-        if self.is_dirty()
+        if !skill_only
+            && self.is_dirty()
             && let Some(p) = &self.loaded_path
         {
             let old = fs::read_to_string(p).unwrap_or_default();
             let new = self.config.render(self.lang).unwrap_or_default();
+            diff.push_str(&format!("{}\n", p.display()));
             if old != new {
                 diff.push_str(&model::diff_lines(&old, &new));
             }
@@ -92,6 +107,7 @@ impl App {
         {
             let old = fs::read_to_string(p).unwrap_or_default();
             let new = skills::render_skill(&self.skill_edit.doc, self.skill_edit.autoinvoke);
+            diff.push_str(&format!("{}\n", p.display()));
             if old != new {
                 diff.push_str(&model::diff_lines(&old, &new));
             }
@@ -102,27 +118,58 @@ impl App {
         self.save_preview = Some(diff);
     }
 
-    pub(super) fn save_current(&mut self) -> bool {
-        let lang = self.lang;
-        let Some(p) = self.loaded_path.clone() else {
-            self.set_status(StatusKind::Err, crate::i18n::t(lang, "status.save_blocked"));
-            return false;
-        };
-        if !self.force_config_save && p.is_file() {
-            let current = fs::read_to_string(&p).ok();
-            if current != self.config.disk_raw {
-                self.conflict = Some(Conflict {
-                    kind: ConflictKind::Config,
-                    disk: current.unwrap_or_default(),
-                    editor: self.config.render(lang).unwrap_or_default(),
-                });
+    fn check_disk(&mut self, path: &Path, kind: ConflictKind, approval: Option<&Conflict>) -> bool {
+        let current = match fs::read_to_string(path) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.set_status(
+                    StatusKind::Err,
+                    f(
+                        self.lang,
+                        "err.read",
+                        &[&path.display().to_string(), &e.to_string()],
+                    ),
+                );
                 return false;
             }
+        };
+        let expected = match kind {
+            ConflictKind::Config => &self.config.disk_raw,
+            ConflictKind::Skill => &self.skill_edit.disk_raw,
+        };
+        if expected == &current
+            || approval.is_some_and(|a| a.kind == kind && a.disk == current && a.path == path)
+        {
+            return true;
+        }
+        let editor = match kind {
+            ConflictKind::Config => self.config.render(self.lang).unwrap_or_default(),
+            ConflictKind::Skill => {
+                skills::render_skill(&self.skill_edit.doc, self.skill_edit.autoinvoke)
+            }
+        };
+        self.conflict = Some(Conflict {
+            path: path.to_owned(),
+            kind,
+            disk: current,
+            editor,
+        });
+        false
+    }
+
+    fn save_current(&mut self, approval: Option<&Conflict>) -> bool {
+        let lang = self.lang;
+        let Some(p) = self.loaded_path.clone() else {
+            return false;
+        };
+        if !self.check_disk(&p, ConflictKind::Config, approval) {
+            return false;
         }
         match self.config.save(&p, lang) {
             Ok(()) => {
                 self.saved_config = self.config.clone();
-                self.force_config_save = false;
+
                 self.set_status(
                     StatusKind::Ok,
                     f(lang, "status.saved", &[&p.display().to_string()]),
@@ -137,21 +184,13 @@ impl App {
     }
 
     /// Write the edited skill to disk. Returns false and keeps the editor open on error.
-    pub(super) fn save_current_skill(&mut self) -> bool {
+    pub(super) fn save_current_skill(&mut self, approval: Option<&Conflict>) -> bool {
         let lang = self.lang;
         let Some(path) = self.skill_edit.loaded.clone() else {
             return true;
         };
-        if !self.force_skill_save && path.is_file() {
-            let current = fs::read_to_string(&path).ok();
-            if current != self.skill_edit.disk_raw {
-                self.conflict = Some(Conflict {
-                    kind: ConflictKind::Skill,
-                    disk: current.unwrap_or_default(),
-                    editor: skills::render_skill(&self.skill_edit.doc, self.skill_edit.autoinvoke),
-                });
-                return false;
-            }
+        if !self.check_disk(&path, ConflictKind::Skill, approval) {
+            return false;
         }
         let text = skills::render_skill(&self.skill_edit.doc, self.skill_edit.autoinvoke);
         match write_skill_file(&path, &text, lang) {
@@ -159,7 +198,7 @@ impl App {
                 self.skill_edit.saved =
                     Some((self.skill_edit.doc.clone(), self.skill_edit.autoinvoke));
                 self.skill_edit.disk_raw = Some(text);
-                self.force_skill_save = false;
+
                 self.set_status(
                     StatusKind::Ok,
                     f(lang, "skills.saved", &[&path.display().to_string()]),
@@ -190,16 +229,47 @@ impl App {
         }
     }
 
-    /// Restore a backup over the loaded config file and reload it.
-    pub(super) fn restore_loaded_backup(&mut self, backup: &Path) {
+    pub(super) fn preview_restore(&mut self, text: String) {
+        let Some(p) = &self.loaded_path else { return };
+        let current = match fs::read_to_string(p) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.set_status(
+                    StatusKind::Err,
+                    f(
+                        self.lang,
+                        "err.read",
+                        &[&p.display().to_string(), &e.to_string()],
+                    ),
+                );
+                return;
+            }
+        };
+        self.save_preview = Some(format!(
+            "{}\n{}",
+            p.display(),
+            model::diff_lines(current.as_deref().unwrap_or_default(), &text)
+        ));
+        self.restore_preview = Some((current, text));
+    }
+
+    pub(super) fn restore_loaded_backup(&mut self, expected: Option<String>, text: String) {
         let Some(p) = self.loaded_path.clone() else {
             return;
         };
-        match fsutil::restore_backup(backup, &p, self.lang) {
+        if fs::read_to_string(&p).ok() != expected {
+            self.preview_restore(text);
+            return;
+        }
+        match fsutil::restore_backup(&text, &p, self.lang) {
             Ok(()) => {
                 self.conflict = None;
                 self.save_preview = None;
-                self.load_path(p.clone());
+                self.load_path(p.clone(), false);
+                if self.status_kind == StatusKind::Err {
+                    return;
+                }
                 self.set_status(
                     StatusKind::Ok,
                     f(self.lang, "top.restored", &[&p.display().to_string()]),
@@ -236,13 +306,13 @@ impl App {
     }
 
     /// Save the config and the skill editor when they have pending edits.
-    pub(super) fn save_all(&mut self) -> bool {
+    pub(super) fn save_all(&mut self, approval: Option<&Conflict>) -> bool {
         let mut ok = true;
-        if self.is_dirty() {
-            ok = self.save_current();
+        if !self.skill_only && self.is_dirty() {
+            ok = self.save_current(approval);
         }
         if ok && self.skill_dirty() {
-            ok = self.save_current_skill();
+            ok = self.save_current_skill(approval);
         }
         ok
     }

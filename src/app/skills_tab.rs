@@ -194,7 +194,7 @@ impl App {
                     ))
                     .clicked()
                 {
-                    self.save_current_skill();
+                    self.request_save(true, None);
                 }
                 ui.add_space(6.0);
                 ui.label(
