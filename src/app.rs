@@ -774,6 +774,15 @@ impl App {
                     .map(|f| f.id.clone())
                     .unwrap_or_default(),
             };
+            let lossy_fields: Option<String> = match &key {
+                AgentKey::File(p) => self
+                    .agent_files
+                    .iter()
+                    .find(|f| &f.path == p)
+                    .filter(|f| !f.warnings().is_empty())
+                    .map(|f| f.warnings().join(", ")),
+                AgentKey::Config(_) => None,
+            };
             let info_line = match &key {
                 AgentKey::Config(_) => t(lang, "agents.info_config").to_string(),
                 AgentKey::File(p) => {
@@ -829,6 +838,13 @@ impl App {
                     ui.label(egui::RichText::new(note).color(ERR_COLOR).small());
                 }
                 ui.label(egui::RichText::new(&info_line).weak().small());
+                if let Some(list) = &lossy_fields {
+                    ui.label(
+                        egui::RichText::new(f(lang, "agents.lossy_warning", &[list]))
+                            .color(WARN_COLOR)
+                            .small(),
+                    );
+                }
                 ui.separator();
 
                 egui::Grid::new("agent_basic")

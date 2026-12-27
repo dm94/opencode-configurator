@@ -44,6 +44,7 @@
   "agents.delete": "Supprimer l'agent",
   "agents.info_config": "Enregistré dans le fichier de configuration. Cliquez sur Enregistrer pour appliquer les modifications.",
   "agents.info_file": "Fichier Markdown : {0} · ID : {1} · {2}. Les modifications sont enregistrées immédiatement ; le prompt système est le corps du fichier.",
+  "agents.lossy_warning": "Certains champs ne peuvent pas être modifiés sans perte ({0}). Ils sont conservés tels quels tant que vous ne les modifiez pas.",
   "agents.field.description": "Description",
   "agents.description_hint": "À quoi il sert (clé pour les sous-agents)",
   "agents.field.mode": "Mode",

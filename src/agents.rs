@@ -1,6 +1,7 @@
 use crate::i18n::{f, Lang};
 use crate::model::{Agent, Rule};
 use serde_json::Value;
+use serde_yaml_ng::Value as Yaml;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,14 +19,59 @@ pub struct AgentFile {
     pub agent: Agent,
     /// Frontmatter keys we do not edit (name, temperature, request, ...) kept as raw lines.
     pub extra_lines: Vec<String>,
+    /// Top-level frontmatter blocks (key + raw text) in file order, so untoched fields keep their exact YAML.
+    blocks: Vec<RawBlock>,
+    /// Agent values parsed from the file, used to detect which fields were edited.
+    baseline: Agent,
+    /// Frontmatter keys that cannot be edited without losing data.
+    warnings: Vec<String>,
+    /// Exact body text read from disk (normalized line endings).
+    body_raw: String,
     /// Exact file content read from disk when the file was loaded.
     raw: String,
+}
+
+#[derive(Debug, Clone)]
+struct RawBlock {
+    /// Top-level key name, empty for comments and blank lines.
+    key: String,
+    /// Original lines of this block joined with `\n`.
+    text: String,
+}
+
+const KNOWN_KEYS: [&str; 10] = [
+    "description",
+    "mode",
+    "model",
+    "color",
+    "system",
+    "steps",
+    "hidden",
+    "disabled",
+    "permission",
+    "permissions",
+];
+
+fn is_known_key(key: &str) -> bool {
+    KNOWN_KEYS.contains(&key)
 }
 
 impl AgentFile {
     /// Update the known on-disk content after this app writes the file.
     pub fn set_raw(&mut self, raw: String) {
+        let parsed = parse_md(&raw);
+        self.agent = parsed.agent.clone();
+        self.extra_lines = parsed.extra_lines;
+        self.blocks = parsed.blocks;
+        self.baseline = parsed.agent;
+        self.warnings = parsed.warnings;
+        self.body_raw = parsed.body_raw;
         self.raw = raw;
+    }
+
+    /// Frontmatter keys that cannot be represented in the editor without loss.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 }
 
@@ -39,6 +85,7 @@ fn unquote(s: &str) -> String {
             if escape {
                 match c {
                     'n' => out.push('\n'),
+                    'r' => out.push('\r'),
                     't' => out.push('\t'),
                     other => out.push(other),
                 }
@@ -71,6 +118,8 @@ fn yaml_str(s: &str) -> String {
                 '\\' => out.push_str("\\\\"),
                 '"' => out.push_str("\\\""),
                 '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
                 other => out.push(other),
             }
         }
@@ -89,102 +138,283 @@ fn map_action(action: &str) -> String {
     }
 }
 
-fn split_kv(line: &str) -> Option<(String, String)> {
-    let (k, v) = line.split_once(':')?;
-    let k = k.trim();
-    if k.is_empty() {
-        return None;
+fn add_warning(warnings: &mut Vec<String>, key: &str) {
+    if !warnings.iter().any(|w| w == key) {
+        warnings.push(key.to_string());
     }
-    Some((unquote(k), unquote(v.trim())))
 }
 
-fn parse_permissions_v2(lines: &[&str]) -> Vec<Rule> {
-    let mut rules: Vec<Rule> = Vec::new();
-    let mut cur: Option<(String, String, String)> = None;
-    let flush = |cur: &mut Option<(String, String, String)>, rules: &mut Vec<Rule>| {
-        if let Some((a, r, e)) = cur.take() {
-            if !a.is_empty() && matches!(e.as_str(), "allow" | "ask" | "deny") {
-                rules.push(Rule::new(map_action(&a), if r.is_empty() { "*".into() } else { r }, e));
-            }
+fn unwrap_tag(v: &Yaml) -> &Yaml {
+    match v {
+        Yaml::Tagged(t) => unwrap_tag(&t.value),
+        other => other,
+    }
+}
+
+fn is_effect(s: &str) -> bool {
+    matches!(s, "allow" | "ask" | "deny")
+}
+
+fn yaml_string(v: &Yaml, key: &str, warnings: &mut Vec<String>) -> Option<String> {
+    match unwrap_tag(v) {
+        Yaml::Null => None,
+        Yaml::String(s) => Some(s.clone()),
+        _ => {
+            add_warning(warnings, key);
+            None
         }
+    }
+}
+
+fn yaml_v1_permissions(v: &Yaml, rules: &mut Vec<Rule>, warnings: &mut Vec<String>) {
+    let Yaml::Mapping(map) = unwrap_tag(v) else {
+        if !matches!(v, Yaml::Null) {
+            add_warning(warnings, "permission");
+        }
+        return;
     };
-    for raw in lines {
-        let t = raw.trim();
-        if t.is_empty() {
+    for (k, val) in map {
+        let Some(action) = k.as_str() else {
+            add_warning(warnings, "permission");
             continue;
-        }
-        let t = match t.strip_prefix("- ") {
-            Some(rest) => {
-                flush(&mut cur, &mut rules);
-                cur = Some((String::new(), String::new(), String::new()));
-                rest.trim()
-            }
-            None => t,
         };
-        // Inline flow map: { action: shell, resource: "*", effect: deny }
-        if t.starts_with('{') && t.ends_with('}') {
-            for part in t[1..t.len() - 1].split(',') {
-                if let Some((k, v)) = split_kv(part) {
-                    if let Some((a, r, e)) = cur.as_mut() {
-                        match k.as_str() {
-                            "action" => *a = v,
-                            "resource" => *r = v,
-                            "effect" => *e = v,
-                            _ => {}
+        let val = unwrap_tag(val);
+        match val {
+            Yaml::String(effect) if is_effect(effect) => {
+                rules.push(Rule::new(map_action(action), "*", effect.clone()));
+            }
+            Yaml::Mapping(resources) => {
+                for (rk, rv) in resources {
+                    let resource = rk.as_str();
+                    let effect = match unwrap_tag(rv) {
+                        Yaml::String(e) if is_effect(e) => Some(e.clone()),
+                        _ => None,
+                    };
+                    match (resource, effect) {
+                        (Some(res), Some(effect)) => {
+                            rules.push(Rule::new(map_action(action), res, effect));
                         }
+                        _ => add_warning(warnings, "permission"),
                     }
                 }
             }
-            continue;
+            _ => add_warning(warnings, "permission"),
         }
-        if let Some((k, v)) = split_kv(t) {
-            if let Some((a, r, e)) = cur.as_mut() {
-                match k.as_str() {
-                    "action" => *a = v,
-                    "resource" => *r = v,
-                    "effect" => *e = v,
-                    _ => {}
+    }
+}
+
+fn yaml_v2_permissions(v: &Yaml, rules: &mut Vec<Rule>, warnings: &mut Vec<String>) {
+    let Yaml::Sequence(items) = unwrap_tag(v) else {
+        if !matches!(v, Yaml::Null) {
+            add_warning(warnings, "permissions");
+        }
+        return;
+    };
+    for item in items {
+        let Yaml::Mapping(map) = unwrap_tag(item) else {
+            add_warning(warnings, "permissions");
+            continue;
+        };
+        let mut action: Option<String> = None;
+        let mut resource: Option<String> = None;
+        let mut effect: Option<String> = None;
+        let mut lossy = false;
+        for (k, val) in map {
+            let Some(field) = k.as_str() else {
+                lossy = true;
+                continue;
+            };
+            let text = match unwrap_tag(val) {
+                Yaml::String(s) => Some(s.clone()),
+                _ => None,
+            };
+            match field {
+                "action" => match text {
+                    Some(s) => action = Some(s),
+                    None => lossy = true,
+                },
+                "resource" => match text {
+                    Some(s) => resource = Some(s),
+                    None => lossy = true,
+                },
+                "effect" => match text {
+                    Some(s) if is_effect(&s) => effect = Some(s),
+                    _ => lossy = true,
+                },
+                _ => lossy = true,
+            }
+        }
+        match (action, effect) {
+            (Some(a), Some(e)) => {
+                let res = resource.unwrap_or_else(|| "*".into());
+                rules.push(Rule::new(a, res, e));
+                if lossy {
+                    add_warning(warnings, "permissions");
                 }
             }
+            _ => add_warning(warnings, "permissions"),
         }
     }
-    flush(&mut cur, &mut rules);
-    rules
 }
 
-fn parse_permission_v1(lines: &[&str]) -> Vec<Rule> {
-    let mut rules: Vec<Rule> = Vec::new();
-    let mut action = String::new();
-    for raw in lines {
-        if raw.trim().is_empty() {
+/// Parse the YAML frontmatter into `Agent` values and list the fields that can lose data when edited.
+fn parse_yaml_frontmatter(fm: &str, blocks: &[RawBlock]) -> (Agent, Vec<String>) {
+    let mut agent = Agent::default();
+    let mut warnings: Vec<String> = Vec::new();
+    let root: Yaml = match serde_yaml_ng::from_str(fm) {
+        Ok(v) => v,
+        Err(_) => {
+            if blocks.iter().any(|b| !b.key.is_empty()) {
+                add_warning(&mut warnings, "frontmatter");
+            }
+            return (agent, warnings);
+        }
+    };
+    let map = match unwrap_tag(&root) {
+        Yaml::Null => return (agent, warnings),
+        Yaml::Mapping(m) => m,
+        _ => {
+            if blocks.iter().any(|b| !b.key.is_empty()) {
+                add_warning(&mut warnings, "frontmatter");
+            }
+            return (agent, warnings);
+        }
+    };
+    for (k, v) in map {
+        let Some(key) = k.as_str() else { continue };
+        match key {
+            "description" => {
+                agent.description = yaml_string(v, "description", &mut warnings);
+                if agent.description.as_deref().is_some_and(|s| s.contains('\n')) {
+                    add_warning(&mut warnings, "description");
+                }
+            }
+            "mode" => {
+                agent.mode = yaml_string(v, "mode", &mut warnings);
+                if agent.mode.as_deref().is_some_and(|s| s.contains('\n')) {
+                    add_warning(&mut warnings, "mode");
+                }
+            }
+            "color" => {
+                agent.color = yaml_string(v, "color", &mut warnings);
+                if agent.color.as_deref().is_some_and(|s| s.contains('\n')) {
+                    add_warning(&mut warnings, "color");
+                }
+            }
+            "system" => {
+                agent.system = yaml_string(v, "system", &mut warnings);
+            }
+            "model" => match unwrap_tag(v) {
+                Yaml::Null => {}
+                Yaml::String(s) => agent.model = Some(Value::String(s.clone())),
+                _ => add_warning(&mut warnings, "model"),
+            },
+            "steps" => match unwrap_tag(v) {
+                Yaml::Null => {}
+                Yaml::Number(n) => match n.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                    Some(v) => agent.steps = Some(v),
+                    None => add_warning(&mut warnings, "steps"),
+                },
+                _ => add_warning(&mut warnings, "steps"),
+            },
+            "hidden" => match unwrap_tag(v) {
+                Yaml::Null => {}
+                Yaml::Bool(b) => agent.hidden = Some(*b),
+                _ => add_warning(&mut warnings, "hidden"),
+            },
+            "disabled" => match unwrap_tag(v) {
+                Yaml::Null => {}
+                Yaml::Bool(b) => agent.disabled = Some(*b),
+                _ => add_warning(&mut warnings, "disabled"),
+            },
+            "permission" => yaml_v1_permissions(v, &mut agent.permissions, &mut warnings),
+            "permissions" => yaml_v2_permissions(v, &mut agent.permissions, &mut warnings),
+            _ => {}
+        }
+    }
+    (agent, warnings)
+}
+
+/// Top-level key of a frontmatter line, if the line starts a new mapping key.
+fn top_level_key(line: &str) -> Option<String> {
+    let first = line.chars().next()?;
+    if matches!(first, ' ' | '\t' | '-' | '#') {
+        return None;
+    }
+    if first == '"' || first == '\'' {
+        let mut escape = false;
+        for (idx, c) in line.char_indices().skip(1) {
+            if escape {
+                escape = false;
+                continue;
+            }
+            if c == '\\' && first == '"' {
+                escape = true;
+                continue;
+            }
+            if c == first {
+                let end = idx + c.len_utf8();
+                if line[end..].starts_with(':') {
+                    return Some(unquote(&line[..end]));
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    let (k, _) = line.split_once(':')?;
+    let k = k.trim();
+    if k.is_empty() {
+        None
+    } else {
+        Some(unquote(k))
+    }
+}
+
+fn split_blocks(fm: &[&str]) -> Vec<RawBlock> {
+    let mut blocks: Vec<RawBlock> = Vec::new();
+    for line in fm {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            blocks.push(RawBlock {
+                key: String::new(),
+                text: line.to_string(),
+            });
             continue;
         }
-        let Some((k, v)) = split_kv(raw.trim()) else { continue };
-        let indent = raw.len() - raw.trim_start().len();
-        if v.is_empty() {
-            // `bash:` opens a resource map
-            action = k;
-        } else if indent <= 2 {
-            // `edit: deny` is a direct effect
-            if matches!(v.as_str(), "allow" | "ask" | "deny") {
-                rules.push(Rule::new(map_action(&k), "*", v));
-                action.clear();
-            } else {
-                action = k;
-            }
-        } else if !action.is_empty() && matches!(v.as_str(), "allow" | "ask" | "deny") {
-            rules.push(Rule::new(map_action(&action), if k.is_empty() { "*".into() } else { k }, v));
+        if let Some(key) = top_level_key(line) {
+            blocks.push(RawBlock {
+                key,
+                text: line.to_string(),
+            });
+        } else if let Some(last) = blocks.last_mut() {
+            last.text.push('\n');
+            last.text.push_str(line);
+        } else {
+            blocks.push(RawBlock {
+                key: String::new(),
+                text: line.to_string(),
+            });
         }
     }
-    rules
+    blocks
 }
 
-/// Parse a Markdown agent file into the shared `Agent` model plus preserved frontmatter lines and body.
-pub fn parse_agent_md(content: &str) -> (Agent, Vec<String>, String) {
+struct ParsedMd {
+    agent: Agent,
+    extra_lines: Vec<String>,
+    blocks: Vec<RawBlock>,
+    warnings: Vec<String>,
+    body_raw: String,
+}
+
+fn parse_md(content: &str) -> ParsedMd {
     let normalized = content.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
     let mut agent = Agent::default();
     let mut extra_lines: Vec<String> = Vec::new();
+    let mut blocks: Vec<RawBlock> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut body_start = 0;
 
     if lines.first().map(|l| l.trim()) == Some("---") {
@@ -192,133 +422,221 @@ pub fn parse_agent_md(content: &str) -> (Agent, Vec<String>, String) {
             let end = pos + 1;
             let fm = &lines[1..end];
             body_start = end + 1;
-
-            // Group top-level keys with their indented blocks.
-            let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
-            for line in fm {
-                let is_top = !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') && !line.starts_with('-');
-                if is_top && line.contains(':') {
-                    let key = line.split_once(':').map(|(k, _)| unquote(k)).unwrap_or_default();
-                    blocks.push((key, vec![*line]));
-                } else if let Some(last) = blocks.last_mut() {
-                    last.1.push(*line);
-                }
-            }
-
-            for (key, block) in blocks {
-                let first_val = block[0].split_once(':').map(|(_, v)| unquote(v.trim())).unwrap_or_default();
-                match key.as_str() {
-                    "description" if !first_val.is_empty() => agent.description = Some(first_val),
-                    "mode" if !first_val.is_empty() => agent.mode = Some(first_val),
-                    "model" if !first_val.is_empty() => agent.model = Some(parse_model(&first_val)),
-                    "color" if !first_val.is_empty() => agent.color = Some(first_val),
-                    "system" if !first_val.is_empty() => agent.system = Some(first_val),
-                    "steps" => agent.steps = first_val.parse::<u32>().ok(),
-                    "hidden" => agent.hidden = parse_bool(&first_val),
-                    "disabled" => agent.disabled = parse_bool(&first_val),
-                    "permission" => {
-                        let rest: Vec<&str> = block[1..].to_vec();
-                        let rules = parse_permission_v1(&rest);
-                        agent.permissions.extend(rules);
-                    }
-                    "permissions" => {
-                        let rest: Vec<&str> = block[1..].to_vec();
-                        let rules = parse_permissions_v2(&rest);
-                        agent.permissions.extend(rules);
-                    }
-                    _ => {
-                        for l in &block {
-                            extra_lines.push((*l).trim_end().to_string());
-                        }
+            blocks = split_blocks(fm);
+            let (parsed_agent, parsed_warnings) = parse_yaml_frontmatter(&fm.join("\n"), &blocks);
+            agent = parsed_agent;
+            warnings = parsed_warnings;
+            for b in &blocks {
+                if !b.key.is_empty() && !is_known_key(&b.key) {
+                    for l in b.text.split('\n') {
+                        extra_lines.push(l.to_string());
                     }
                 }
             }
         }
     }
 
-    let body = if body_start < lines.len() {
+    let body_raw = if body_start < lines.len() {
         lines[body_start..].join("\n")
     } else {
         String::new()
     };
-    agent.system = Some(body.trim_start_matches('\n').trim_end().to_string()).filter(|s| !s.is_empty());
-    (agent, extra_lines, body.trim_start_matches('\n').trim_end().to_string())
-}
-
-fn parse_model(v: &str) -> Value {
-    // `provider/model#variant` stays a string; numbers and objects are not expected.
-    Value::String(v.to_string())
-}
-
-fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim() {
-        "true" | "yes" => Some(true),
-        "false" | "no" => Some(false),
-        _ => None,
+    let body = body_raw.trim_start_matches('\n').trim_end().to_string();
+    if !body.is_empty() {
+        agent.system = Some(body);
+    }
+    ParsedMd {
+        agent,
+        extra_lines,
+        blocks,
+        warnings,
+        body_raw,
     }
 }
 
-/// Render an `AgentFile` back to Markdown (frontmatter + body). Preserved unknown keys go first.
+/// Parse a Markdown agent file into the shared `Agent` model plus preserved frontmatter lines and body.
+#[cfg(test)]
+pub fn parse_agent_md(content: &str) -> (Agent, Vec<String>, String) {
+    let parsed = parse_md(content);
+    let body = parsed.body_raw.trim_start_matches('\n').trim_end().to_string();
+    (parsed.agent, parsed.extra_lines, body)
+}
+
+fn emit_str_field(
+    fm: &mut Vec<String>,
+    key: &str,
+    cur: &Option<String>,
+    base: &Option<String>,
+    raw: &str,
+    seen: &mut Vec<String>,
+) {
+    if seen.iter().any(|s| s == key) {
+        return;
+    }
+    seen.push(key.to_string());
+    if cur == base {
+        fm.push(raw.to_string());
+    } else if let Some(v) = cur {
+        fm.push(format!("{key}: {}", yaml_str(v)));
+    }
+}
+
+fn emit_new_str(fm: &mut Vec<String>, seen: &[String], key: &str, cur: &Option<String>, base: &Option<String>) {
+    if seen.iter().any(|s| s == key) || cur == base {
+        return;
+    }
+    if let Some(v) = cur {
+        fm.push(format!("{key}: {}", yaml_str(v)));
+    }
+}
+
+fn emit_permissions(fm: &mut Vec<String>, rules: &[Rule]) {
+    if rules.is_empty() {
+        return;
+    }
+    fm.push("permissions:".into());
+    for r in rules {
+        fm.push(format!("  - action: {}", yaml_str(&r.action)));
+        fm.push(format!("    resource: {}", yaml_str(&r.resource)));
+        fm.push(format!("    effect: {}", yaml_str(&r.effect)));
+    }
+}
+
+/// Render an `AgentFile` back to Markdown (frontmatter + body). Untouched fields keep their original YAML.
 pub fn render_agent_md(file: &AgentFile) -> String {
     let a = &file.agent;
+    let b = &file.baseline;
     let mut fm: Vec<String> = Vec::new();
-    for l in &file.extra_lines {
-        fm.push(l.clone());
-    }
-    if let Some(v) = &a.description {
-        fm.push(format!("description: {}", yaml_str(v)));
-    }
-    if let Some(v) = &a.mode {
-        fm.push(format!("mode: {}", yaml_str(v)));
-    }
-    if let Some(v) = &a.model {
-        let text = match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        fm.push(format!("model: {}", yaml_str(&text)));
-    }
-    if let Some(v) = &a.color {
-        fm.push(format!("color: {}", yaml_str(v)));
-    }
-    if let Some(v) = a.steps {
-        fm.push(format!("steps: {v}"));
-    }
-    if a.hidden == Some(true) {
-        fm.push("hidden: true".into());
-    }
-    if a.disabled == Some(true) {
-        fm.push("disabled: true".into());
-    }
-    if !a.permissions.is_empty() {
-        fm.push("permissions:".into());
-        for r in &a.permissions {
-            fm.push(format!("  - action: {}", yaml_str(&r.action)));
-            fm.push(format!("    resource: {}", yaml_str(&r.resource)));
-            fm.push(format!("    effect: {}", yaml_str(&r.effect)));
+    let mut seen: Vec<String> = Vec::new();
+    let perms_changed = a.permissions != b.permissions;
+    let mut perms_emitted = false;
+
+    for block in &file.blocks {
+        let key = block.key.as_str();
+        match key {
+            "description" => emit_str_field(&mut fm, key, &a.description, &b.description, &block.text, &mut seen),
+            "mode" => emit_str_field(&mut fm, key, &a.mode, &b.mode, &block.text, &mut seen),
+            "model" => {
+                if seen.iter().any(|s| s == "model") {
+                    continue;
+                }
+                seen.push("model".to_string());
+                if a.model == b.model {
+                    fm.push(block.text.clone());
+                } else if let Some(v) = &a.model {
+                    let text = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    fm.push(format!("model: {}", yaml_str(&text)));
+                }
+            }
+            "color" => emit_str_field(&mut fm, key, &a.color, &b.color, &block.text, &mut seen),
+            "steps" => {
+                if seen.iter().any(|s| s == "steps") {
+                    continue;
+                }
+                seen.push("steps".to_string());
+                if a.steps == b.steps {
+                    fm.push(block.text.clone());
+                } else if let Some(v) = a.steps {
+                    fm.push(format!("steps: {v}"));
+                }
+            }
+            "hidden" => {
+                if seen.iter().any(|s| s == "hidden") {
+                    continue;
+                }
+                seen.push("hidden".to_string());
+                if a.hidden == b.hidden {
+                    fm.push(block.text.clone());
+                } else if let Some(v) = a.hidden {
+                    fm.push(format!("hidden: {v}"));
+                }
+            }
+            "disabled" => {
+                if seen.iter().any(|s| s == "disabled") {
+                    continue;
+                }
+                seen.push("disabled".to_string());
+                if a.disabled == b.disabled {
+                    fm.push(block.text.clone());
+                } else if let Some(v) = a.disabled {
+                    fm.push(format!("disabled: {v}"));
+                }
+            }
+            "permission" | "permissions" => {
+                if !perms_changed {
+                    fm.push(block.text.clone());
+                } else if !perms_emitted {
+                    emit_permissions(&mut fm, &a.permissions);
+                    perms_emitted = true;
+                }
+            }
+            _ => fm.push(block.text.clone()),
         }
     }
-    let body = a.system.clone().unwrap_or_default();
+
+    emit_new_str(&mut fm, &seen, "description", &a.description, &b.description);
+    emit_new_str(&mut fm, &seen, "mode", &a.mode, &b.mode);
+    if !seen.iter().any(|s| s == "model") && a.model != b.model {
+        if let Some(v) = &a.model {
+            let text = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            fm.push(format!("model: {}", yaml_str(&text)));
+        }
+    }
+    emit_new_str(&mut fm, &seen, "color", &a.color, &b.color);
+    if !seen.iter().any(|s| s == "steps") && a.steps != b.steps {
+        if let Some(v) = a.steps {
+            fm.push(format!("steps: {v}"));
+        }
+    }
+    if !seen.iter().any(|s| s == "hidden") && a.hidden != b.hidden {
+        if let Some(v) = a.hidden {
+            fm.push(format!("hidden: {v}"));
+        }
+    }
+    if !seen.iter().any(|s| s == "disabled") && a.disabled != b.disabled {
+        if let Some(v) = a.disabled {
+            fm.push(format!("disabled: {v}"));
+        }
+    }
+    let has_perm_block = file
+        .blocks
+        .iter()
+        .any(|blk| blk.key == "permission" || blk.key == "permissions");
+    if !has_perm_block && perms_changed {
+        emit_permissions(&mut fm, &a.permissions);
+    }
+
     let mut out = String::from("---\n");
-    for l in fm {
-        out.push_str(&l);
+    for l in &fm {
+        out.push_str(l);
         out.push('\n');
     }
     out.push_str("---\n");
-    let body = body.trim_start_matches('\n').trim_end();
-    if !body.is_empty() {
-        out.push('\n');
-        out.push_str(body);
-        out.push('\n');
+    if a.system == b.system {
+        out.push_str(&file.body_raw);
+    } else {
+        let body = a.system.as_deref().unwrap_or("").trim_start_matches('\n').trim_end();
+        if !body.is_empty() {
+            out.push('\n');
+            out.push_str(body);
+            out.push('\n');
+        }
     }
     out
 }
 
 pub fn read_agent_file(path: &Path, path_id: &str, source: &str) -> Option<AgentFile> {
     let raw = fs::read_to_string(path).ok()?;
-    let (agent, extra_lines, _) = parse_agent_md(&raw);
+    let parsed = parse_md(&raw);
     // A frontmatter `name` overrides the path-derived ID (opencode v2).
-    let name_id = extra_lines
+    let name_id = parsed
+        .extra_lines
         .iter()
         .find_map(|l| l.strip_prefix("name:").map(|v| unquote(v.trim())))
         .filter(|s| !s.trim().is_empty());
@@ -328,8 +646,12 @@ pub fn read_agent_file(path: &Path, path_id: &str, source: &str) -> Option<Agent
         path_id: path_id.to_string(),
         path: path.to_path_buf(),
         source: source.to_string(),
-        agent,
-        extra_lines,
+        baseline: parsed.agent.clone(),
+        agent: parsed.agent,
+        extra_lines: parsed.extra_lines,
+        blocks: parsed.blocks,
+        warnings: parsed.warnings,
+        body_raw: parsed.body_raw,
         raw,
     })
 }
@@ -402,6 +724,23 @@ pub fn discover_agent_files(base_dir: &Path, global_dir: &Path) -> Vec<AgentFile
 mod tests {
     use super::*;
 
+    fn agent_file_from(raw: &str) -> AgentFile {
+        let parsed = parse_md(raw);
+        AgentFile {
+            id: "test".into(),
+            path_id: "test".into(),
+            path: PathBuf::from("test.md"),
+            source: "global".into(),
+            baseline: parsed.agent.clone(),
+            agent: parsed.agent,
+            extra_lines: parsed.extra_lines,
+            blocks: parsed.blocks,
+            warnings: parsed.warnings,
+            body_raw: parsed.body_raw,
+            raw: raw.to_string(),
+        }
+    }
+
     #[test]
     fn parses_v1_frontmatter() {
         let raw = "---\nname: CodeReviewer\ndescription: Code review agent\nmode: subagent\ntemperature: 0.1\npermission:\n  bash:\n    \"*\": \"deny\"\n  edit: \"allow\"\n  task:\n    contextscout: \"allow\"\n---\n\n# Reviewer\n\nBody text\n";
@@ -425,7 +764,8 @@ mod tests {
     #[test]
     fn parses_v2_permissions_and_roundtrips() {
         let raw = "---\ndescription: \"Reviews: code\"\nmode: subagent\nmodel: anthropic/claude#high\nsteps: 12\nhidden: true\npermissions:\n  - action: edit\n    resource: \"*\"\n    effect: deny\n  - action: shell\n    resource: \"git status *\"\n    effect: allow\n---\nBody\n";
-        let (a, extra, _) = parse_agent_md(raw);
+        let file = agent_file_from(raw);
+        let a = &file.agent;
         assert_eq!(a.description.as_deref(), Some("Reviews: code"));
         assert_eq!(a.model, Some(Value::String("anthropic/claude#high".into())));
         assert_eq!(a.steps, Some(12));
@@ -433,21 +773,72 @@ mod tests {
         assert_eq!(a.permissions.len(), 2);
         assert_eq!(a.permissions[1], Rule::new("shell", "git status *", "allow"));
 
-        let file = AgentFile {
-            id: "reviewer".into(),
-            path_id: "reviewer".into(),
-            path: PathBuf::from("reviewer.md"),
-            source: "global".into(),
-            agent: a,
-            extra_lines: extra,
-            raw: String::new(),
-        };
         let text = render_agent_md(&file);
-        let (back, _, body) = parse_agent_md(&text);
-        assert_eq!(back.permissions, file.agent.permissions);
-        assert_eq!(back.description, file.agent.description);
-        assert_eq!(back.mode, file.agent.mode);
-        assert_eq!(body, "Body");
+        let back = agent_file_from(&text);
+        assert_eq!(back.agent.permissions, file.agent.permissions);
+        assert_eq!(back.agent.description, file.agent.description);
+        assert_eq!(back.agent.mode, file.agent.mode);
+        assert_eq!(back.agent.system.as_deref(), Some("Body"));
+        assert_eq!(text, raw);
+    }
+
+    #[test]
+    fn preserves_multiline_and_nested_metadata_when_editing_model() {
+        let raw = "---\nname: reviewer\ndescription: |\n  Reviews code\n  with details\nmode: subagent\nmodel: old/model\nsteps: 5\ntools:\n  bash: false\n  nested:\n    - one\n    - two\npermission:\n  bash:\n    \"*\": \"deny\"\n  edit:\n    \"src/**\": \"allow\"\n---\n\nBody line\n";
+        let mut file = agent_file_from(raw);
+        assert_eq!(
+            file.agent.description.as_deref(),
+            Some("Reviews code\nwith details\n")
+        );
+        assert_eq!(
+            file.agent.permissions,
+            vec![
+                Rule::new("shell", "*", "deny"),
+                Rule::new("edit", "src/**", "allow"),
+            ]
+        );
+        assert!(file.warnings().iter().any(|w| w == "description"));
+
+        file.agent.model = Some(Value::String("new/model".into()));
+        let text = render_agent_md(&file);
+        assert!(text.contains("description: |\n  Reviews code\n  with details\n"), "{text}");
+        assert!(text.contains("tools:\n  bash: false\n  nested:\n    - one\n    - two\n"), "{text}");
+        assert!(text.contains("permission:\n  bash:\n    \"*\": \"deny\"\n  edit:\n    \"src/**\": \"allow\"\n"), "{text}");
+        assert!(text.contains("model: new/model\n"), "{text}");
+        assert!(text.contains("steps: 5\n"), "{text}");
+        assert!(text.ends_with("---\n\nBody line\n"), "{text}");
+
+        let back = agent_file_from(&text);
+        assert_eq!(back.agent.description, file.agent.description);
+        assert_eq!(back.agent.permissions, file.agent.permissions);
+        assert_eq!(back.agent.model, file.agent.model);
+        assert_eq!(back.agent.steps, file.agent.steps);
+        assert_eq!(back.extra_lines, file.extra_lines);
+    }
+
+    #[test]
+    fn warns_on_lossy_permissions_and_preserves_them() {
+        let raw = "---\ndescription: x\npermissions:\n  - action: shell\n    resource: \"*\"\n    effect: deny\n    custom: 1\n---\nBody\n";
+        let mut file = agent_file_from(raw);
+        assert!(file.warnings().iter().any(|w| w == "permissions"));
+        assert_eq!(file.agent.permissions, vec![Rule::new("shell", "*", "deny")]);
+
+        file.agent.description = Some("y".into());
+        let text = render_agent_md(&file);
+        assert_eq!(
+            text,
+            "---\ndescription: y\npermissions:\n  - action: shell\n    resource: \"*\"\n    effect: deny\n    custom: 1\n---\nBody\n"
+        );
+    }
+
+    #[test]
+    fn invalid_yaml_frontmatter_is_preserved() {
+        let raw = "---\ndescription: Review\nmode: : bad\n---\nBody\n";
+        let mut file = agent_file_from(raw);
+        assert!(file.warnings().iter().any(|w| w == "frontmatter"));
+        file.agent.description = Some("New".into());
+        let text = render_agent_md(&file);
+        assert_eq!(text, "---\ndescription: New\nmode: : bad\n---\nBody\n");
     }
 
     #[test]

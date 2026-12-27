@@ -44,6 +44,7 @@
   "agents.delete": "Delete agent",
   "agents.info_config": "Stored in the config file. Press Save to apply your changes.",
   "agents.info_file": "Markdown file: {0} · ID: {1} · {2}. Changes are saved immediately; the system prompt is the file body.",
+  "agents.lossy_warning": "Some fields cannot be edited without loss ({0}). They are kept as they are unless you change them.",
   "agents.field.description": "Description",
   "agents.description_hint": "What it is for (key for subagents)",
   "agents.field.mode": "Mode",

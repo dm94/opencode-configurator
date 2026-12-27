@@ -44,6 +44,7 @@
   "agents.delete": "Eliminar agente",
   "agents.info_config": "Se guarda en el archivo de configuración. Pulsa Guardar para aplicar los cambios.",
   "agents.info_file": "Archivo Markdown: {0} · ID: {1} · {2}. Los cambios se guardan al instante; el prompt de sistema es el cuerpo del archivo.",
+  "agents.lossy_warning": "Algunos campos no se pueden editar sin pérdida ({0}). Se conservan tal cual si no los cambias.",
   "agents.field.description": "Descripción",
   "agents.description_hint": "Para qué sirve (clave en subagentes)",
   "agents.field.mode": "Modo",
