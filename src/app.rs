@@ -1,4 +1,5 @@
 use crate::agents::{self, AgentFile};
+use crate::i18n::{f, t, Lang};
 use crate::model::{self, Agent, Config, McpServer, Rule};
 use crate::skills::{self, SkillDoc, SkillInfo};
 use eframe::egui;
@@ -40,6 +41,7 @@ pub struct App {
     config: Config,
     status: String,
     tab: Tab,
+    lang: Lang,
     // Agents
     agent_files: Vec<AgentFile>,
     selected_agent: Option<AgentKey>,
@@ -65,50 +67,58 @@ pub struct App {
     new_source: String,
 }
 
-fn effect_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<String>) -> bool {
+fn effect_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, lang: Lang) -> bool {
     let before = value.clone();
     let label = match value.as_deref() {
-        None => "Heredar",
-        Some("allow") => "Permitir",
-        Some("ask") => "Preguntar",
-        Some("deny") => "Denegar",
+        None => t(lang, "opt.inherit"),
+        Some("allow") => t(lang, "opt.allow"),
+        Some("ask") => t(lang, "opt.ask"),
+        Some("deny") => t(lang, "opt.deny"),
         Some(other) => other,
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
         .width(118.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "Heredar");
-            ui.selectable_value(value, Some("allow".to_string()), "Permitir");
-            ui.selectable_value(value, Some("ask".to_string()), "Preguntar");
-            ui.selectable_value(value, Some("deny".to_string()), "Denegar");
+            ui.selectable_value(value, None, t(lang, "opt.inherit"));
+            ui.selectable_value(value, Some("allow".to_string()), t(lang, "opt.allow"));
+            ui.selectable_value(value, Some("ask".to_string()), t(lang, "opt.ask"));
+            ui.selectable_value(value, Some("deny".to_string()), t(lang, "opt.deny"));
         });
     *value != before
 }
 
-fn opt_bool_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<bool>) {
+fn opt_bool_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<bool>, lang: Lang) {
     let label = match value {
-        None => "Por defecto",
-        Some(true) => "Sí",
-        Some(false) => "No",
+        None => t(lang, "opt.default"),
+        Some(true) => t(lang, "opt.yes"),
+        Some(false) => t(lang, "opt.no"),
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
         .width(118.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "Por defecto");
-            ui.selectable_value(value, Some(true), "Sí");
-            ui.selectable_value(value, Some(false), "No");
+            ui.selectable_value(value, None, t(lang, "opt.default"));
+            ui.selectable_value(value, Some(true), t(lang, "opt.yes"));
+            ui.selectable_value(value, Some(false), t(lang, "opt.no"));
         });
 }
 
-fn opt_str_combo(ui: &mut egui::Ui, id: &str, value: &mut Option<String>, options: &[&str]) {
-    let label = value.clone().unwrap_or_else(|| "Por defecto".to_string());
+fn opt_str_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut Option<String>,
+    options: &[&str],
+    lang: Lang,
+) {
+    let label = value
+        .clone()
+        .unwrap_or_else(|| t(lang, "opt.default").to_string());
     egui::ComboBox::from_id_salt(id)
         .selected_text(label)
         .width(118.0)
         .show_ui(ui, |ui| {
-            ui.selectable_value(value, None, "Por defecto");
+            ui.selectable_value(value, None, t(lang, "opt.default"));
             for o in options {
                 ui.selectable_value(value, Some(o.to_string()), *o);
             }
@@ -141,18 +151,19 @@ fn opt_multiline(ui: &mut egui::Ui, value: &mut Option<String>, rows: usize, hin
 
 impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let lang = Lang::from_system();
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let (path, config, status) = if base_dir.join("opencode.jsonc").exists() {
             let p = base_dir.join("opencode.jsonc");
-            let (c, s) = Self::load_config(&p);
+            let (c, s) = Self::load_config(&p, lang);
             (p, c, s)
         } else if base_dir.join("opencode.json").exists() {
             let p = base_dir.join("opencode.json");
-            let (c, s) = Self::load_config(&p);
+            let (c, s) = Self::load_config(&p, lang);
             (p, c, s)
         } else {
             let p = base_dir.join("opencode.jsonc");
-            (p, Config::new(), "No existe opencode.jsonc: se creará al guardar.".to_string())
+            (p, Config::new(), t(lang, "status.no_file").to_string())
         };
         let mut app = App {
             base_dir,
@@ -160,6 +171,7 @@ impl App {
             config,
             status,
             tab: Tab::Agents,
+            lang,
             agent_files: Vec::new(),
             selected_agent: None,
             new_agent: String::new(),
@@ -186,15 +198,15 @@ impl App {
         app
     }
 
-    fn load_config(path: &Path) -> (Config, String) {
-        match Config::load(path) {
-            Ok(c) => (c, format!("Config cargada: {}", path.display())),
+    fn load_config(path: &Path, lang: Lang) -> (Config, String) {
+        match Config::load(path, lang) {
+            Ok(c) => (c, f(lang, "status.loaded", &[&path.display().to_string()])),
             Err(e) => (Config::new(), e),
         }
     }
 
     fn load_path(&mut self, path: PathBuf) {
-        let (config, status) = Self::load_config(&path);
+        let (config, status) = Self::load_config(&path, self.lang);
         self.config = config;
         self.path_input = path.to_string_lossy().to_string();
         self.status = status;
@@ -259,6 +271,7 @@ impl App {
     }
 
     fn commit_agent(&mut self, key: &AgentKey, agent: Agent) {
+        let lang = self.lang;
         match key {
             AgentKey::Config(id) => {
                 if self.config.agents.contains_key(id) {
@@ -266,10 +279,13 @@ impl App {
                 }
             }
             AgentKey::File(path) => {
-                if let Some(f) = self.agent_files.iter_mut().find(|f| &f.path == path) {
-                    f.agent = agent;
-                    match agents::write_agent_file(f) {
-                        Ok(true) => self.status = format!("Guardado en {}", f.path.display()),
+                if let Some(file) = self.agent_files.iter_mut().find(|f| &f.path == path) {
+                    file.agent = agent;
+                    match agents::write_agent_file(file, lang) {
+                        Ok(true) => {
+                            self.status =
+                                f(lang, "status.saved", &[&file.path.display().to_string()])
+                        }
                         Ok(false) => {}
                         Err(e) => self.status = e,
                     }
@@ -308,18 +324,23 @@ impl App {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.heading("OpenCode Configurator");
+                ui.heading(t(lang, "app.title"));
                 ui.separator();
-                if ui.button("Proyecto").on_hover_text("Editar ./opencode.jsonc").clicked() {
+                if ui
+                    .button(t(lang, "top.project"))
+                    .on_hover_text(t(lang, "top.project_hover"))
+                    .clicked()
+                {
                     let p = self.base_dir.join("opencode.jsonc");
                     self.load_path(p);
                 }
                 if ui
-                    .button("Global")
-                    .on_hover_text("Editar ~/.config/opencode/opencode.jsonc")
+                    .button(t(lang, "top.global"))
+                    .on_hover_text(t(lang, "top.global_hover"))
                     .clicked()
                 {
                     let dir = model::global_config_dir();
@@ -330,23 +351,35 @@ impl App {
                     };
                     self.load_path(p);
                 }
-                ui.label("Archivo:");
+                ui.label(t(lang, "top.file"));
                 ui.add(egui::TextEdit::singleline(&mut self.path_input).desired_width(380.0));
-                if ui.button("Cargar").clicked() {
+                if ui.button(t(lang, "top.load")).clicked() {
                     let p = PathBuf::from(self.path_input.trim());
                     self.load_path(p);
                 }
-                if ui.button("💾 Guardar").clicked() {
+                if ui.button(t(lang, "top.save")).clicked() {
                     let p = PathBuf::from(self.path_input.trim());
                     if p.as_os_str().is_empty() {
-                        self.status = "Escribe una ruta de archivo.".into();
+                        self.status = t(lang, "status.need_path").into();
                     } else {
-                        match self.config.save(&p) {
-                            Ok(()) => self.status = format!("Guardado en {}", p.display()),
+                        match self.config.save(&p, lang) {
+                            Ok(()) => {
+                                self.status = f(lang, "status.saved", &[&p.display().to_string()])
+                            }
                             Err(e) => self.status = e,
                         }
                     }
                 }
+                ui.separator();
+                ui.label(t(lang, "top.language"));
+                egui::ComboBox::from_id_salt("lang_select")
+                    .selected_text(self.lang.label())
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for l in Lang::all() {
+                            ui.selectable_value(&mut self.lang, l, l.label());
+                        }
+                    });
             });
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(&self.status).weak());
@@ -356,18 +389,19 @@ impl App {
     }
 
     fn agents_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         egui::SidePanel::left("agents_side")
             .resizable(true)
             .default_width(240.0)
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
-                ui.strong("Agentes");
-                ui.label(egui::RichText::new("Selecciona uno para editarlo.").weak().small());
+                ui.strong(t(lang, "agents.title"));
+                ui.label(egui::RichText::new(t(lang, "agents.select_hint")).weak().small());
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
                     let entries = self.agent_entries();
                     if entries.is_empty() {
-                        ui.label(egui::RichText::new("Aún no hay agentes.").weak());
+                        ui.label(egui::RichText::new(t(lang, "agents.empty")).weak());
                     }
                     let mut header_cfg = false;
                     let mut header_file = false;
@@ -376,14 +410,12 @@ impl App {
                         let is_cfg = matches!(e.key, AgentKey::Config(_));
                         if is_cfg && !header_cfg {
                             header_cfg = true;
-                            ui.label(egui::RichText::new("En el JSON de configuración").weak().small());
+                            ui.label(egui::RichText::new(t(lang, "agents.group_config")).weak().small());
                         }
                         if !is_cfg && !header_file {
                             header_file = true;
                             ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("Archivos Markdown (agent/ y agents/)").weak().small(),
-                            );
+                            ui.label(egui::RichText::new(t(lang, "agents.group_files")).weak().small());
                         }
                         let label = format!("{}  ({mode})", e.label);
                         if ui
@@ -395,31 +427,31 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.label("Nuevo agente");
+                ui.label(t(lang, "agents.new"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_agent)
-                            .hint_text("ej: reviewer")
+                            .hint_text(t(lang, "agents.new_hint"))
                             .desired_width(130.0),
                     );
-                    if ui.button("Añadir").clicked() {
+                    if ui.button(t(lang, "agents.add")).clicked() {
                         let id = self.new_agent.trim().to_string();
                         if id.is_empty() {
-                            self.status = "Escribe un ID para el agente.".into();
+                            self.status = t(lang, "agents.err_id").into();
                         } else if id.contains(char::is_whitespace) {
-                            self.status = "El ID no puede tener espacios.".into();
+                            self.status = t(lang, "agents.err_space").into();
                         } else if self.config.agents.contains_key(&id) {
-                            self.status = format!("El agente '{id}' ya existe.");
+                            self.status = f(lang, "agents.err_exists", &[&id]);
                         } else {
                             self.config.agents.insert(id.clone(), Agent::default());
                             self.selected_agent = Some(AgentKey::Config(id.clone()));
                             self.new_agent.clear();
-                            self.status = format!("Agente '{id}' añadido.");
+                            self.status = f(lang, "agents.added", &[&id]);
                         }
                     }
                 });
                 ui.add_space(8.0);
-                ui.label("Añadir agente integrado:");
+                ui.label(t(lang, "agents.builtin"));
                 ui.horizontal_wrapped(|ui| {
                     for (id, mode) in BUILTINS {
                         if !self.config.agents.contains_key(id) && ui.button(id).clicked() {
@@ -429,7 +461,7 @@ impl App {
                             };
                             self.config.agents.insert(id.to_string(), a);
                             self.selected_agent = Some(AgentKey::Config(id.to_string()));
-                            self.status = format!("Agente integrado '{id}' añadido para sobrescribir.");
+                            self.status = f(lang, "agents.builtin_added", &[id]);
                         }
                     }
                 });
@@ -438,7 +470,7 @@ impl App {
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(key) = self.selected_agent.clone() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Selecciona un agente o añade uno nuevo.");
+                    ui.label(t(lang, "agents.none_selected"));
                 });
                 return;
             };
@@ -457,17 +489,16 @@ impl App {
                     .unwrap_or_default(),
             };
             let info_line = match &key {
-                AgentKey::Config(id) => format!(
-                    "Se guarda en agents.{id} de opencode.json. Los cambios se escriben al elegir Guardar."
-                ),
+                AgentKey::Config(id) => f(lang, "agents.info_config", &[id]),
                 AgentKey::File(p) => {
-                    let f = self.agent_files.iter().find(|f| &f.path == p);
-                    let (source, path_id) = f
+                    let fnd = self.agent_files.iter().find(|f| &f.path == p);
+                    let (source, path_id) = fnd
                         .map(|f| (f.source.clone(), f.path_id.clone()))
                         .unwrap_or_default();
-                    format!(
-                        "Archivo Markdown ({source}): {}  ·  ID de archivo: {path_id}. Los cambios se guardan en el archivo al instante. El prompt de sistema se guarda como cuerpo del archivo.",
-                        p.display()
+                    f(
+                        lang,
+                        "agents.info_file",
+                        &[&source, &p.display().to_string(), &path_id],
                     )
                 }
             };
@@ -479,7 +510,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.heading(&name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Eliminar agente").clicked() {
+                        if ui.button(t(lang, "agents.delete")).clicked() {
                             delete_agent = true;
                         }
                     });
@@ -491,11 +522,11 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Descripción");
-                        opt_text(ui, &mut a.description, "Para qué sirve (clave en subagentes)", 420.0);
+                        ui.label(t(lang, "agents.field.description"));
+                        opt_text(ui, &mut a.description, t(lang, "agents.description_hint"), 420.0);
                         ui.end_row();
 
-                        ui.label("Modo");
+                        ui.label(t(lang, "agents.field.mode"));
                         let mut mode = a.mode.clone().unwrap_or_else(|| "primary".into());
                         if !["primary", "subagent", "all"].contains(&mode.as_str()) {
                             mode = "primary".into();
@@ -511,7 +542,7 @@ impl App {
                         a.mode = Some(mode);
                         ui.end_row();
 
-                        ui.label("Modelo");
+                        ui.label(t(lang, "agents.field.model"));
                         let mut model_text = match &a.model {
                             None => String::new(),
                             Some(Value::String(s)) => s.clone(),
@@ -519,7 +550,7 @@ impl App {
                         };
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut model_text)
-                                .hint_text("provider/model#variant (vacío = heredar)")
+                                .hint_text(t(lang, "agents.model_hint"))
                                 .desired_width(420.0),
                         );
                         if resp.changed() {
@@ -531,11 +562,11 @@ impl App {
                         }
                         ui.end_row();
 
-                        ui.label("Color");
+                        ui.label(t(lang, "agents.field.color"));
                         opt_text(ui, &mut a.color, "#ff6b6b", 140.0);
                         ui.end_row();
 
-                        ui.label("Pasos máximos");
+                        ui.label(t(lang, "agents.field.steps"));
                         let mut steps_on = a.steps.is_some();
                         let mut steps = a.steps.unwrap_or(8);
                         ui.horizontal(|ui| {
@@ -552,16 +583,22 @@ impl App {
                         });
                         ui.end_row();
 
-                        ui.label("Oculto");
+                        ui.label(t(lang, "agents.field.hidden"));
                         let mut hidden = a.hidden.unwrap_or(false);
-                        if ui.checkbox(&mut hidden, "No mostrar en listados ni catálogo de subagentes").changed() {
+                        if ui
+                            .checkbox(&mut hidden, t(lang, "agents.hidden_hint"))
+                            .changed()
+                        {
                             a.hidden = if hidden { Some(true) } else { None };
                         }
                         ui.end_row();
 
-                        ui.label("Desactivado");
+                        ui.label(t(lang, "agents.field.disabled"));
                         let mut disabled = a.disabled.unwrap_or(false);
-                        if ui.checkbox(&mut disabled, "Desactivar este agente").changed() {
+                        if ui
+                            .checkbox(&mut disabled, t(lang, "agents.disabled_hint"))
+                            .changed()
+                        {
                             a.disabled = if disabled { Some(true) } else { None };
                         }
                         ui.end_row();
@@ -569,23 +606,23 @@ impl App {
 
                 ui.add_space(8.0);
                 ui.label(if is_file {
-                    "Prompt de sistema (cuerpo del archivo Markdown)"
+                    t(lang, "agents.system_file")
                 } else {
-                    "Prompt de sistema"
+                    t(lang, "agents.system")
                 });
-                opt_multiline(ui, &mut a.system, 7, "Instrucciones propias del agente...");
+                opt_multiline(ui, &mut a.system, 7, t(lang, "agents.system_hint"));
 
                 ui.add_space(10.0);
-                ui.collapsing("MCPs que puede usar", |ui| {
+                ui.collapsing(t(lang, "agents.mcps"), |ui| {
                     if servers.is_empty() {
-                        ui.label(egui::RichText::new("No hay servidores MCP. Añádelos en la pestaña MCPs.").weak());
+                        ui.label(egui::RichText::new(t(lang, "agents.mcps_empty")).weak());
                     }
                     for srv in &servers {
                         let action = model::mcp_action(srv);
                         let mut allowed = model::agent_can_use_mcp(&a, srv);
                         if ui
                             .checkbox(&mut allowed, format!("{srv}   (acción: {action})"))
-                            .on_hover_text("Desmarcar añade una regla deny para las herramientas de este servidor.")
+                            .on_hover_text(t(lang, "agents.mcp_hover"))
                             .changed()
                         {
                             model::set_rule(
@@ -598,36 +635,27 @@ impl App {
                     }
                 });
 
-                ui.collapsing("Skills permitidas", |ui| {
+                ui.collapsing(t(lang, "agents.skills"), |ui| {
                     if skill_list.is_empty() {
-                        ui.label(
-                            egui::RichText::new(
-                                "No se encontraron skills. Crea una o añade fuentes en la pestaña Skills.",
-                            )
-                            .weak(),
-                        );
+                        ui.label(egui::RichText::new(t(lang, "agents.skills_empty")).weak());
                     }
                     for sk in &skill_list {
                         let cur = model::effective_effect(&a.permissions, "skill", &sk.id);
                         let mut sel = cur.clone();
                         ui.horizontal(|ui| {
                             ui.label(format!("{}  ({})", sk.id, sk.name));
-                            if effect_combo(ui, &format!("skill_{name}_{}", sk.id), &mut sel) {
+                            if effect_combo(ui, &format!("skill_{name}_{}", sk.id), &mut sel, lang) {
                                 model::set_rule(&mut a.permissions, "skill", &sk.id, sel.as_deref());
                             }
                         });
                     }
-                    ui.label(
-                        egui::RichText::new("Heredar no añade regla. Denegar oculta la skill a este agente.")
-                            .weak()
-                            .small(),
-                    );
+                    ui.label(egui::RichText::new(t(lang, "agents.skills_hint")).weak().small());
                 });
 
-                ui.collapsing("Todas las reglas de permisos del agente", |ui| {
+                ui.collapsing(t(lang, "agents.rules"), |ui| {
                     let rules = a.permissions.clone();
                     if rules.is_empty() {
-                        ui.label(egui::RichText::new("Sin reglas propias.").weak());
+                        ui.label(egui::RichText::new(t(lang, "agents.rules_empty")).weak());
                     }
                     let mut remove: Option<usize> = None;
                     egui::Grid::new("rules_grid")
@@ -635,16 +663,16 @@ impl App {
                         .striped(true)
                         .spacing([8.0, 4.0])
                         .show(ui, |ui| {
-                            ui.strong("Acción");
-                            ui.strong("Recurso");
-                            ui.strong("Efecto");
+                            ui.strong(t(lang, "agents.rules_action"));
+                            ui.strong(t(lang, "agents.rules_resource"));
+                            ui.strong(t(lang, "agents.rules_effect"));
                             ui.strong("");
                             ui.end_row();
                             for (i, r) in rules.iter().enumerate() {
                                 ui.monospace(&r.action);
                                 ui.monospace(&r.resource);
                                 ui.monospace(&r.effect);
-                                if ui.small_button("Quitar").clicked() {
+                                if ui.small_button(t(lang, "agents.rules_remove")).clicked() {
                                     remove = Some(i);
                                 }
                                 ui.end_row();
@@ -657,27 +685,35 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_rule_action)
-                                .hint_text("acción (shell, edit, subagent...)")
+                                .hint_text(t(lang, "agents.rule_action_hint"))
                                 .desired_width(190.0),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_rule_resource)
-                                .hint_text("recurso (*, git status *, reviewer)")
+                                .hint_text(t(lang, "agents.rule_resource_hint"))
                                 .desired_width(200.0),
                         );
                         egui::ComboBox::from_id_salt("new_rule_effect")
-                            .selected_text(&self.new_rule_effect)
+                            .selected_text(
+                                match self.new_rule_effect.as_str() {
+                                    "allow" => t(lang, "opt.allow"),
+                                    "ask" => t(lang, "opt.ask"),
+                                    "deny" => t(lang, "opt.deny"),
+                                    other => other,
+                                }
+                                .to_string(),
+                            )
                             .width(90.0)
                             .show_ui(ui, |ui| {
                                 for e in ["allow", "ask", "deny"] {
                                     ui.selectable_value(&mut self.new_rule_effect, e.to_string(), e);
                                 }
                             });
-                        if ui.button("Añadir regla").clicked() {
+                        if ui.button(t(lang, "agents.add_rule")).clicked() {
                             let action = self.new_rule_action.trim().to_string();
                             let resource = self.new_rule_resource.trim().to_string();
                             if action.is_empty() || resource.is_empty() {
-                                self.status = "La regla necesita acción y recurso.".into();
+                                self.status = t(lang, "agents.rule_err").into();
                             } else {
                                 a.permissions.push(Rule::new(action, resource, self.new_rule_effect.clone()));
                                 self.new_rule_action.clear();
@@ -685,7 +721,7 @@ impl App {
                         }
                     });
                     ui.label(
-                        egui::RichText::new("La última regla que coincide gana; las reglas nuevas se añaden al final.")
+                        egui::RichText::new(t(lang, "agents.rules_hint"))
                             .weak()
                             .small(),
                     );
@@ -693,7 +729,7 @@ impl App {
 
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("Los subagentes que puede lanzar este agente se configuran en la pestaña Subagentes.")
+                    egui::RichText::new(t(lang, "agents.subagents_hint"))
                         .weak()
                         .small(),
                 );
@@ -703,11 +739,19 @@ impl App {
                 match &key {
                     AgentKey::Config(id) => {
                         self.config.agents.remove(id);
-                        self.status = format!("Agente '{id}' eliminado del JSON. Guarda para aplicar.");
+                        self.status = f(lang, "agents.deleted_config", &[id]);
                     }
                     AgentKey::File(p) => match fs::remove_file(p) {
-                        Ok(()) => self.status = format!("Archivo eliminado: {}", p.display()),
-                        Err(e) => self.status = format!("No se pudo eliminar {}: {e}", p.display()),
+                        Ok(()) => {
+                            self.status = f(lang, "agents.file_deleted", &[&p.display().to_string()])
+                        }
+                        Err(e) => {
+                            self.status = f(
+                                lang,
+                                "err.write",
+                                &[&p.display().to_string(), &e.to_string()],
+                            )
+                        }
                     },
                 }
                 self.selected_agent = None;
@@ -719,23 +763,28 @@ impl App {
     }
 
     fn mcps_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         self.sync_mcp_buffers();
         egui::SidePanel::left("mcp_side")
             .resizable(true)
             .default_width(240.0)
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
-                ui.strong("Servidores MCP");
-                ui.label(egui::RichText::new("Se guardan en mcp.servers.<nombre>.").weak().small());
+                ui.strong(t(lang, "mcp.title"));
+                ui.label(egui::RichText::new(t(lang, "mcp.store_hint")).weak().small());
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                     let names: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
                     if names.is_empty() {
-                        ui.label(egui::RichText::new("Aún no hay servidores.").weak());
+                        ui.label(egui::RichText::new(t(lang, "mcp.empty")).weak());
                     }
                     for name in names {
                         let s = &self.config.mcp.servers[&name];
-                        let flag = if s.disabled == Some(true) { " · desactivado" } else { "" };
+                        let flag = if s.disabled == Some(true) {
+                            t(lang, "mcp.disabled_tag")
+                        } else {
+                            ""
+                        };
                         let label = format!("{name}  ({}){flag}", s.kind);
                         if ui
                             .selectable_label(self.selected_mcp.as_deref() == Some(name.as_str()), label)
@@ -746,27 +795,27 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.label("Nuevo servidor");
+                ui.label(t(lang, "mcp.new"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_mcp)
-                            .hint_text("ej: context7")
+                            .hint_text(t(lang, "mcp.new_hint"))
                             .desired_width(130.0),
                     );
-                    if ui.button("Añadir").clicked() {
+                    if ui.button(t(lang, "common.add")).clicked() {
                         let id = self.new_mcp.trim().to_string();
                         if id.is_empty() {
-                            self.status = "Escribe un nombre para el servidor.".into();
+                            self.status = t(lang, "mcp.err_name").into();
                         } else if id.contains(char::is_whitespace) {
-                            self.status = "El nombre no puede tener espacios.".into();
+                            self.status = t(lang, "mcp.err_space").into();
                         } else if self.config.mcp.servers.contains_key(&id) {
-                            self.status = format!("El servidor '{id}' ya existe.");
+                            self.status = f(lang, "mcp.err_exists", &[&id]);
                         } else {
                             self.config.mcp.servers.insert(id.clone(), McpServer::default());
                             self.selected_mcp = Some(id.clone());
                             self.mcp_loaded = None;
                             self.new_mcp.clear();
-                            self.status = format!("Servidor '{id}' añadido (local).");
+                            self.status = f(lang, "mcp.added", &[&id]);
                         }
                     }
                 });
@@ -775,7 +824,7 @@ impl App {
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(name) = self.selected_mcp.clone() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Selecciona un servidor MCP o añade uno nuevo.");
+                    ui.label(t(lang, "mcp.none_selected"));
                 });
                 return;
             };
@@ -790,7 +839,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.heading(&name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Eliminar servidor").clicked() {
+                        if ui.button(t(lang, "mcp.delete")).clicked() {
                             delete_server = true;
                         }
                     });
@@ -801,7 +850,7 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Tipo");
+                        ui.label(t(lang, "mcp.field.type"));
                         let mut kind = s.kind.clone();
                         egui::ComboBox::from_id_salt("mcp_kind")
                             .selected_text(&kind)
@@ -829,11 +878,11 @@ impl App {
                         ui.end_row();
 
                         if s.kind == "remote" {
-                            ui.label("URL");
+                            ui.label(t(lang, "mcp.field.url"));
                             opt_text(ui, &mut s.url, "https://mcp.example.com/mcp", 420.0);
                             ui.end_row();
 
-                            ui.label("Cabeceras");
+                            ui.label(t(lang, "mcp.field.headers"));
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.headers_text)
                                     .hint_text("Authorization=Bearer {env:MCP_API_KEY}")
@@ -844,9 +893,9 @@ impl App {
                             s.headers = model::parse_kv(&self.headers_text);
                             ui.end_row();
 
-                            ui.label("OAuth");
+                            ui.label(t(lang, "mcp.field.oauth"));
                             if ui
-                                .checkbox(&mut self.oauth_enabled, "Usar OAuth (desmarcar escribe oauth: false)")
+                                .checkbox(&mut self.oauth_enabled, t(lang, "mcp.oauth_hint"))
                                 .changed()
                             {
                                 if self.oauth_enabled {
@@ -859,7 +908,7 @@ impl App {
                             }
                             ui.end_row();
                         } else {
-                            ui.label("Comando");
+                            ui.label(t(lang, "mcp.field.command"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.command_text)
                                     .hint_text("npx -y @modelcontextprotocol/server-everything")
@@ -870,11 +919,11 @@ impl App {
                             s.command = if args.is_empty() { None } else { Some(args) };
                             ui.end_row();
 
-                            ui.label("Directorio (cwd)");
+                            ui.label(t(lang, "mcp.field.cwd"));
                             opt_text(ui, &mut s.cwd, ".", 420.0);
                             ui.end_row();
 
-                            ui.label("Entorno");
+                            ui.label(t(lang, "mcp.field.env"));
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.env_text)
                                     .hint_text("LOG_LEVEL=info\nMCP_API_KEY={env:MCP_API_KEY}")
@@ -886,49 +935,45 @@ impl App {
                             ui.end_row();
                         }
 
-                        ui.label("Desactivado");
+                        ui.label(t(lang, "mcp.field.disabled"));
                         let mut disabled = s.disabled == Some(true);
-                        if ui.checkbox(&mut disabled, "No conectar (disabled: true)").changed() {
+                        if ui.checkbox(&mut disabled, t(lang, "mcp.disabled_hint")).changed() {
                             s.disabled = if disabled { Some(true) } else { None };
                         }
                         ui.end_row();
 
-                        ui.label("Code Mode");
-                        opt_bool_combo(ui, "mcp_codemode", &mut s.codemode);
+                        ui.label(t(lang, "mcp.field.codemode"));
+                        opt_bool_combo(ui, "mcp_codemode", &mut s.codemode, lang);
                         ui.end_row();
 
-                        ui.label("Pool");
-                        opt_bool_combo(ui, "mcp_pool", &mut s.pool);
+                        ui.label(t(lang, "mcp.field.pool"));
+                        opt_bool_combo(ui, "mcp_pool", &mut s.pool, lang);
                         ui.end_row();
 
-                        ui.label("Protocolo");
-                        opt_str_combo(ui, "mcp_protocol", &mut s.protocol, &["auto", "legacy", "2026-07-28"]);
+                        ui.label(t(lang, "mcp.field.protocol"));
+                        opt_str_combo(
+                            ui,
+                            "mcp_protocol",
+                            &mut s.protocol,
+                            &["auto", "legacy", "2026-07-28"],
+                            lang,
+                        );
                         ui.end_row();
                     });
 
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Uso por agente").strong());
+                ui.label(egui::RichText::new(t(lang, "mcp.usage")).strong());
                 if server_names.len() > 1 || self.config.agents.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "Marca o desmarca cada servidor en la pestaña Agentes para limitar qué agente puede usar cada MCP.",
-                        )
-                        .weak()
-                        .small(),
-                    );
+                    ui.label(egui::RichText::new(t(lang, "mcp.usage_hint")).weak().small());
                 }
-                ui.label(
-                    egui::RichText::new("Usa {env:VARIABLE} para secretos; no escribas claves en el archivo.")
-                        .weak()
-                        .small(),
-                );
+                ui.label(egui::RichText::new(t(lang, "mcp.secret_hint")).weak().small());
             });
 
             if delete_server {
                 self.config.mcp.servers.remove(&name);
                 self.selected_mcp = None;
                 self.mcp_loaded = None;
-                self.status = format!("Servidor '{name}' eliminado.");
+                self.status = f(lang, "mcp.deleted", &[&name]);
             } else if self.config.mcp.servers.contains_key(&name) {
                 self.config.mcp.servers.insert(name, s);
             }
@@ -936,22 +981,19 @@ impl App {
     }
 
     fn skills_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let mut refresh = false;
         egui::SidePanel::left("skills_side")
             .resizable(true)
             .default_width(300.0)
             .show_inside(ui, |ui| {
                 ui.add_space(6.0);
-                ui.strong("Skills encontradas");
-                ui.label(
-                    egui::RichText::new("Busca en ~/.config/opencode/skills, .opencode/skills y las fuentes de config.")
-                        .weak()
-                        .small(),
-                );
+                ui.strong(t(lang, "skills.title"));
+                ui.label(egui::RichText::new(t(lang, "skills.search_hint")).weak().small());
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     if self.skills.is_empty() {
-                        ui.label(egui::RichText::new("No se encontraron skills.").weak());
+                        ui.label(egui::RichText::new(t(lang, "skills.empty")).weak());
                     }
                     for sk in &self.skills {
                         let label = format!("{}  —  {}", sk.id, sk.source);
@@ -964,12 +1006,12 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.strong("Fuentes en skills[]");
+                ui.strong(t(lang, "skills.sources"));
                 let mut remove_idx = None;
                 for (i, src) in self.config.skills.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(src);
-                        if ui.small_button("Quitar").clicked() {
+                        if ui.small_button(t(lang, "skills.remove")).clicked() {
                             remove_idx = Some(i);
                         }
                     });
@@ -981,15 +1023,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_source)
-                            .hint_text("./team-skills o https://...")
+                            .hint_text(t(lang, "skills.source_hint"))
                             .desired_width(190.0),
                     );
-                    if ui.button("Añadir").clicked() {
+                    if ui.button(t(lang, "skills.add")).clicked() {
                         let src = self.new_source.trim().to_string();
                         if src.is_empty() {
-                            self.status = "Escribe una ruta o URL.".into();
+                            self.status = t(lang, "skills.src_err").into();
                         } else if self.config.skills.contains(&src) {
-                            self.status = "Esa fuente ya existe.".into();
+                            self.status = t(lang, "skills.src_exists").into();
                         } else {
                             self.config.skills.push(src);
                             self.new_source.clear();
@@ -998,23 +1040,23 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.strong("Crear skill nueva");
+                ui.strong(t(lang, "skills.create"));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_skill_id)
-                            .hint_text("ej: git-release")
+                            .hint_text(t(lang, "skills.create_hint"))
                             .desired_width(130.0),
                     );
-                    if ui.button("Crear").clicked() {
+                    if ui.button(t(lang, "skills.create_btn")).clicked() {
                         let id = self.new_skill_id.trim().to_string();
                         let doc = SkillDoc {
                             name: id.clone(),
                             description: String::new(),
                             body: String::new(),
                         };
-                        match skills::create_skill(&self.base_dir, &id, &doc, true) {
+                        match skills::create_skill(&self.base_dir, &id, &doc, true, lang) {
                             Ok(path) => {
-                                self.status = format!("Skill creada: {}", path.display());
+                                self.status = f(lang, "skills.created", &[&path.display().to_string()]);
                                 self.new_skill_id.clear();
                                 self.selected_skill = Some(id);
                                 self.skill_loaded = None;
@@ -1024,7 +1066,7 @@ impl App {
                         }
                     }
                 });
-                ui.label(egui::RichText::new("Se crea en .opencode/skills/<id>/SKILL.md").weak().small());
+                ui.label(egui::RichText::new(t(lang, "skills.create_path")).weak().small());
             });
 
         if refresh {
@@ -1034,7 +1076,7 @@ impl App {
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let Some(id) = self.selected_skill.clone() else {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Selecciona una skill para editarla o crea una nueva.");
+                    ui.label(t(lang, "skills.none_selected"));
                 });
                 return;
             };
@@ -1043,7 +1085,7 @@ impl App {
                 return;
             };
             if self.skill_loaded.as_deref() != Some(info.path.as_path()) {
-                match skills::read_skill(&info.path) {
+                match skills::read_skill(&info.path, lang) {
                     Ok((doc, autoinvoke)) => {
                         self.skill_doc = doc;
                         self.skill_autoinvoke = autoinvoke;
@@ -1068,23 +1110,20 @@ impl App {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        ui.label("Nombre");
+                        ui.label(t(lang, "skills.field.name"));
                         ui.add(egui::TextEdit::singleline(&mut self.skill_doc.name).desired_width(420.0));
                         ui.end_row();
-                        ui.label("Descripción");
+                        ui.label(t(lang, "skills.field.description"));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.skill_doc.description)
-                                .hint_text("Cuándo usarla; la ve el modelo")
+                                .hint_text(t(lang, "skills.desc_hint"))
                                 .desired_width(420.0),
                         );
                         ui.end_row();
                     });
-                ui.checkbox(
-                    &mut self.skill_autoinvoke,
-                    "Autoinvocar: mostrar la skill al modelo en su lista disponible",
-                );
+                ui.checkbox(&mut self.skill_autoinvoke, t(lang, "skills.autoinvoke"));
                 ui.add_space(8.0);
-                ui.label("Instrucciones (cuerpo de SKILL.md)");
+                ui.label(t(lang, "skills.body"));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.skill_doc.body)
                         .desired_rows(18)
@@ -1092,29 +1131,30 @@ impl App {
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.add_space(8.0);
-                if ui.button("💾 Guardar skill").clicked() {
+                if ui.button(t(lang, "skills.save")).clicked() {
                     let text = skills::render_skill(&self.skill_doc, self.skill_autoinvoke);
                     match fs::write(&info.path, text) {
                         Ok(()) => {
-                            self.status = format!("Skill guardada: {}", info.path.display());
+                            self.status = f(lang, "skills.saved", &[&info.path.display().to_string()]);
                             self.skill_loaded = None;
                         }
-                        Err(e) => self.status = format!("No se pudo guardar: {e}"),
+                        Err(e) => {
+                            self.status = f(
+                                lang,
+                                "skills.save_err",
+                                &[&e.to_string()],
+                            )
+                        }
                     }
                 }
                 ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "El permiso de cada skill por agente se ajusta en la pestaña Agentes.",
-                    )
-                    .weak()
-                    .small(),
-                );
+                ui.label(egui::RichText::new(t(lang, "skills.perm_hint")).weak().small());
             });
         });
     }
 
     fn subagents_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let entries = self.agent_entries();
         let mut targets: Vec<String> = Vec::new();
         for e in &entries {
@@ -1125,27 +1165,16 @@ impl App {
 
         egui::ScrollArea::both().show(ui, |ui| {
             ui.add_space(6.0);
-            ui.strong("Subagentes que puede lanzar cada agente");
-            ui.label(
-                egui::RichText::new(
-                    "Incluye agentes del JSON y archivos Markdown. Cada celda añade una regla 'subagent' con el ID del subagente. 'Base' aplica a todos (recurso *). La última regla que coincide gana. Con permisos propios, el hijo usa sus reglas, no las del padre. Los cambios en archivos Markdown se guardan al instante.",
-                )
-                .weak()
-                .small(),
-            );
+            ui.strong(t(lang, "sub.title"));
+            ui.label(egui::RichText::new(t(lang, "sub.hint")).weak().small());
             ui.add_space(8.0);
 
             if entries.is_empty() {
-                ui.label("No hay agentes. Crea uno en la pestaña Agentes o revisa tu configuración.");
+                ui.label(t(lang, "sub.empty"));
                 return;
             }
             if targets.is_empty() {
-                ui.label(
-                    egui::RichText::new(
-                        "No hay agentes con modo 'subagent' o 'all'. Cambia el modo de un agente para poder controlarlo aquí.",
-                    )
-                    .weak(),
-                );
+                ui.label(egui::RichText::new(t(lang, "sub.no_targets")).weak());
                 return;
             }
 
@@ -1154,11 +1183,11 @@ impl App {
                 .striped(true)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
-                    ui.strong("Agente padre");
-                    for t in &targets {
-                        ui.strong(t);
+                    ui.strong(t(lang, "sub.parent_col"));
+                    for tgt in &targets {
+                        ui.strong(tgt);
                     }
-                    ui.strong("Base (todos)");
+                    ui.strong(t(lang, "sub.base_col"));
                     ui.end_row();
 
                     for e in &entries {
@@ -1166,19 +1195,19 @@ impl App {
                         let mut changed = false;
                         ui.label(&e.label);
 
-                        for t in &targets {
-                            let cur = model::effective_effect(&a.permissions, "subagent", t);
+                        for tgt in &targets {
+                            let cur = model::effective_effect(&a.permissions, "subagent", tgt);
                             let mut sel = cur.clone();
-                            let id = format!("sa_{}_{t}", e.label);
-                            if effect_combo(ui, &id, &mut sel) {
-                                model::set_rule(&mut a.permissions, "subagent", t, sel.as_deref());
+                            let id = format!("sa_{}_{tgt}", e.label);
+                            if effect_combo(ui, &id, &mut sel, lang) {
+                                model::set_rule(&mut a.permissions, "subagent", tgt, sel.as_deref());
                                 changed = true;
                             }
                         }
 
                         let mut base = model::effective_effect(&a.permissions, "subagent", "*");
                         let id = format!("sb_{}", e.label);
-                        if effect_combo(ui, &id, &mut base) {
+                        if effect_combo(ui, &id, &mut base, lang) {
                             model::set_rule(&mut a.permissions, "subagent", "*", base.as_deref());
                             changed = true;
                         }
@@ -1195,13 +1224,7 @@ impl App {
             }
 
             ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new(
-                    "Consejo: para denegar todos y permitir solo 'reviewer', pon 'Base' en Denegar y 'reviewer' en Permitir. Los integrados 'general' y 'explore' existen aunque no estén en la tabla; usa el campo de reglas del agente padre para controlarlos.",
-                )
-                .weak()
-                .small(),
-            );
+            ui.label(egui::RichText::new(t(lang, "sub.tip")).weak().small());
         });
     }
 }
@@ -1209,13 +1232,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.top_bar(ctx);
+        let lang = self.lang;
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Agents, "Agentes");
-                ui.selectable_value(&mut self.tab, Tab::Mcps, "MCPs");
-                ui.selectable_value(&mut self.tab, Tab::Skills, "Skills");
-                ui.selectable_value(&mut self.tab, Tab::Subagents, "Subagentes");
+                ui.selectable_value(&mut self.tab, Tab::Agents, t(lang, "tab.agents"));
+                ui.selectable_value(&mut self.tab, Tab::Mcps, t(lang, "tab.mcps"));
+                ui.selectable_value(&mut self.tab, Tab::Skills, t(lang, "tab.skills"));
+                ui.selectable_value(&mut self.tab, Tab::Subagents, t(lang, "tab.subagents"));
             });
             ui.add_space(4.0);
         });

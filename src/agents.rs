@@ -1,3 +1,4 @@
+use crate::i18n::{f, Lang};
 use crate::model::{Agent, Rule};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -324,7 +325,7 @@ pub fn read_agent_file(path: &Path, path_id: &str, source: &str) -> Option<Agent
 }
 
 /// Write the agent Markdown file. Returns `true` only when the file content changed.
-pub fn write_agent_file(file: &AgentFile) -> Result<bool, String> {
+pub fn write_agent_file(file: &AgentFile, lang: Lang) -> Result<bool, String> {
     let text = render_agent_md(file);
     if let Ok(current) = fs::read_to_string(&file.path) {
         if current == text {
@@ -332,7 +333,7 @@ pub fn write_agent_file(file: &AgentFile) -> Result<bool, String> {
         }
     }
     fs::write(&file.path, text)
-        .map_err(|e| format!("No se pudo escribir {}: {e}", file.path.display()))?;
+        .map_err(|e| f(lang, "err.write", &[&file.path.display().to_string(), &e.to_string()]))?;
     Ok(true)
 }
 

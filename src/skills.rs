@@ -1,3 +1,4 @@
+use crate::i18n::{f, Lang};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,8 +118,9 @@ pub fn render_skill(doc: &SkillDoc, autoinvoke: bool) -> String {
     out
 }
 
-pub fn read_skill(path: &Path) -> Result<(SkillDoc, bool), String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("No se pudo leer {}: {e}", path.display()))?;
+pub fn read_skill(path: &Path, lang: Lang) -> Result<(SkillDoc, bool), String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
     Ok(parse_skill(&raw))
 }
 
@@ -170,7 +172,9 @@ fn scan_dir(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<String, S
 }
 
 fn insert_skill(id: &str, path: &Path, source: &str, out: &mut BTreeMap<String, SkillInfo>) {
-    let (doc, autoinvoke) = read_skill(path).unwrap_or_default();
+    let (doc, autoinvoke) = fs::read_to_string(path)
+        .map(|raw| parse_skill(&raw))
+        .unwrap_or_default();
     let name = if doc.name.is_empty() { id.to_string() } else { doc.name };
     out.insert(
         id.to_string(),
@@ -210,17 +214,29 @@ pub fn valid_skill_id(id: &str) -> bool {
 }
 
 /// Create `.opencode/skills/<id>/SKILL.md` under base_dir. Fails if it already exists.
-pub fn create_skill(base_dir: &Path, id: &str, doc: &SkillDoc, autoinvoke: bool) -> Result<PathBuf, String> {
+pub fn create_skill(
+    base_dir: &Path,
+    id: &str,
+    doc: &SkillDoc,
+    autoinvoke: bool,
+    lang: Lang,
+) -> Result<PathBuf, String> {
     if !valid_skill_id(id) {
-        return Err("El ID debe ser minúsculas, números y guiones (ej: git-release).".into());
+        return Err(f(lang, "err.skill_id", &[]));
     }
     let dir = base_dir.join(".opencode").join("skills").join(id);
     let path = dir.join("SKILL.md");
     if path.exists() {
-        return Err(format!("La skill '{id}' ya existe en {}", path.display()));
+        return Err(f(
+            lang,
+            "err.skill_exists",
+            &[id, &path.display().to_string()],
+        ));
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("No se pudo crear {}: {e}", dir.display()))?;
-    fs::write(&path, render_skill(doc, autoinvoke)).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| f(lang, "err.create_dir", &[&dir.display().to_string(), &e.to_string()]))?;
+    fs::write(&path, render_skill(doc, autoinvoke))
+        .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))?;
     Ok(path)
 }
 
@@ -323,13 +339,13 @@ mod tests {
         assert!(!valid_skill_id("-bad"));
         let root = std::env::temp_dir().join(format!("occ-create-{}", std::process::id()));
         let doc = SkillDoc { name: "Demo".into(), description: "Demo skill".into(), body: "Do it".into() };
-        let path = create_skill(&root, "demo", &doc, true).unwrap();
+        let path = create_skill(&root, "demo", &doc, true, Lang::En).unwrap();
         assert!(path.exists());
         assert!(path.ends_with("SKILL.md"));
         assert_eq!(path.parent().unwrap().file_name().unwrap(), "demo");
-        let (back, _) = read_skill(&path).unwrap();
+        let (back, _) = read_skill(&path, Lang::En).unwrap();
         assert_eq!(back, doc);
-        assert!(create_skill(&root, "demo", &doc, true).is_err());
+        assert!(create_skill(&root, "demo", &doc, true, Lang::En).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

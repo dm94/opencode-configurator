@@ -1,3 +1,4 @@
+use crate::i18n::{f, Lang};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -143,17 +144,18 @@ impl Config {
     }
 
     /// Load an opencode.json / opencode.jsonc file. A missing file gives a new config.
-    pub fn load(path: &Path) -> Result<Config, String> {
+    pub fn load(path: &Path, lang: Lang) -> Result<Config, String> {
         if !path.exists() {
             return Ok(Config::new());
         }
-        let raw = fs::read_to_string(path).map_err(|e| format!("No se pudo leer {}: {e}", path.display()))?;
+        let raw = fs::read_to_string(path)
+            .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
         let clean = strip_jsonc(&raw);
         if clean.trim().is_empty() {
             return Ok(Config::new());
         }
         let mut cfg: Config = serde_json::from_str(&clean)
-            .map_err(|e| format!("JSON inválido en {}: {e}", path.display()))?;
+            .map_err(|e| f(lang, "err.json", &[&path.display().to_string(), &e.to_string()]))?;
         cfg.migrate_legacy_mcp();
         Ok(cfg)
     }
@@ -180,15 +182,18 @@ impl Config {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    pub fn save(&self, path: &Path, lang: Lang) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| format!("No se pudo crear {}: {e}", parent.display()))?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| f(lang, "err.create_dir", &[&parent.display().to_string(), &e.to_string()]))?;
             }
         }
-        let mut text = serde_json::to_string_pretty(self).map_err(|e| format!("No se pudo serializar: {e}"))?;
+        let mut text = serde_json::to_string_pretty(self)
+            .map_err(|e| f(lang, "err.serialize", &[&e.to_string()]))?;
         text.push('\n');
-        fs::write(path, text).map_err(|e| format!("No se pudo escribir {}: {e}", path.display()))
+        fs::write(path, text)
+            .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))
     }
 }
 
@@ -546,8 +551,8 @@ mod tests {
         let mut agent = Agent::default();
         agent.mode = Some("subagent".into());
         cfg.agents.insert("reviewer".into(), agent);
-        cfg.save(&path).unwrap();
-        let loaded = Config::load(&path).unwrap();
+        cfg.save(&path, Lang::En).unwrap();
+        let loaded = Config::load(&path, Lang::En).unwrap();
         assert_eq!(loaded.agents["reviewer"].mode.as_deref(), Some("subagent"));
         assert_eq!(loaded.schema.as_deref(), Some(DEFAULT_SCHEMA));
         let _ = fs::remove_dir_all(&dir);

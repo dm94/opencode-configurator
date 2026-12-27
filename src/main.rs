@@ -2,6 +2,7 @@
 
 mod agents;
 mod app;
+mod i18n;
 mod model;
 mod skills;
 
