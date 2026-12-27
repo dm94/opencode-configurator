@@ -173,5 +173,7 @@
   "skills.empty_title": "Aucune skill trouvée",
   "skills.empty_body": "Les skills sont des fichiers d'instructions que les agents chargent quand ils en ont besoin. Créez-en une à gauche ou ajoutez un dossier de skills dans les sources.",
   "sub.short_hint": "Choisissez ce que chaque agent peut lancer. Chaque cellule ajoute une règle ; la dernière règle qui correspond gagne.",
-  "sub.how": "Comment fonctionnent ces règles ?"
+  "sub.how": "Comment fonctionnent ces règles ?",
+  "agents.rule_action_pick": "Choisissez une action...",
+  "agents.rule_action_any": "Toutes les actions (*)"
 }

@@ -42,6 +42,25 @@ const BUILTINS: [(&str, &str); 4] = [
     ("explore", "subagent"),
 ];
 
+/// Built-in opencode v2 permission actions. Plugins and MCP servers can add more.
+const RULE_ACTIONS: [&str; 15] = [
+    "read",
+    "edit",
+    "glob",
+    "grep",
+    "shell",
+    "subagent",
+    "skill",
+    "question",
+    "webfetch",
+    "websearch",
+    "external_directory",
+    "generate_image",
+    "execute",
+    "opencode_list_mcp_resources",
+    "opencode_read_mcp_resource",
+];
+
 const OK_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 200, 135);
 const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 190, 90);
 const ERR_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 120, 110);
@@ -95,6 +114,14 @@ fn mcp_kind_label(lang: Lang, kind: &str) -> String {
     match kind {
         "remote" => t(lang, "mcp.kind.remote").to_string(),
         "local" => t(lang, "mcp.kind.local").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn rule_action_label(lang: Lang, action: &str) -> String {
+    match action {
+        "" => t(lang, "agents.rule_action_pick").to_string(),
+        "*" => t(lang, "agents.rule_action_any").to_string(),
         other => other.to_string(),
     }
 }
@@ -935,12 +962,29 @@ impl App {
                         a.permissions.remove(i);
                     }
                     ui.add_space(4.0);
+                    let mut actions: Vec<String> = vec!["*".to_string()];
+                    for act in RULE_ACTIONS {
+                        actions.push(act.to_string());
+                    }
+                    for srv in &servers {
+                        let act = model::mcp_action(srv);
+                        if !actions.contains(&act) {
+                            actions.push(act);
+                        }
+                    }
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_rule_action)
-                                .hint_text(t(lang, "agents.rule_action_hint"))
-                                .desired_width(190.0),
-                        );
+                        egui::ComboBox::from_id_salt("new_rule_action")
+                            .selected_text(rule_action_label(lang, &self.new_rule_action))
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for act in &actions {
+                                    ui.selectable_value(
+                                        &mut self.new_rule_action,
+                                        act.clone(),
+                                        rule_action_label(lang, act),
+                                    );
+                                }
+                            });
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_rule_resource)
                                 .hint_text(t(lang, "agents.rule_resource_hint"))
