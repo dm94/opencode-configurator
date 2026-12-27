@@ -48,7 +48,7 @@ Every agent has its own permission rules, and the app shows them as an ordered t
 
 ### MCP server editor
 
-- Local servers: command line (quoted arguments work), working directory, environment variables.
+- Local servers: command line (arguments with spaces, quotes or empty values are quoted; the argument array is only replaced when the command text changes), working directory, environment variables.
 - Remote servers: URL, headers, OAuth on or off.
 - Extra options: code mode, pool, protocol, disabled.
 - Secrets stay out of the file: use `{env:VARIABLE}` in headers and environment.

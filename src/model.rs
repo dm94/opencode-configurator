@@ -382,6 +382,24 @@ pub fn split_command(input: &str) -> Vec<String> {
     args
 }
 
+/// Build a command line from arguments. Arguments with spaces, quotes, backslashes or
+/// an empty argument are double-quoted so `split_command` gives the same list back.
+pub fn join_command(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            let needs_quotes = a.is_empty()
+                || a.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+            if needs_quotes {
+                let escaped = a.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Parse `KEY=VALUE` lines into a map. Blank lines and `#` comments are skipped.
 pub fn parse_kv(input: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -533,6 +551,21 @@ mod tests {
         assert_eq!(split_command("npx -y @playwright/mcp"), vec!["npx", "-y", "@playwright/mcp"]);
         assert_eq!(split_command("tool --flag \"a b\" 'c d'"), vec!["tool", "--flag", "a b", "c d"]);
         assert!(split_command("   ").is_empty());
+    }
+
+    #[test]
+    fn joins_command_reversibly() {
+        let args = vec![
+            "C:\\Program Files\\server.exe".to_string(),
+            "--flag".to_string(),
+            "a \"quoted\" value".to_string(),
+            String::new(),
+            "it's".to_string(),
+            "end\\".to_string(),
+        ];
+        let line = join_command(&args);
+        assert_eq!(split_command(&line), args);
+        assert_eq!(join_command(&["npx".into(), "-y".into(), "demo".into()]), "npx -y demo");
     }
 
     #[test]

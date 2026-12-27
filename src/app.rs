@@ -90,6 +90,9 @@ pub struct App {
     selected_mcp: Option<String>,
     new_mcp: String,
     command_text: String,
+    // Command line the text field was loaded with. The command array is only replaced
+    // when the user changes this text.
+    command_loaded: String,
     env_text: String,
     headers_text: String,
     oauth_enabled: bool,
@@ -293,6 +296,7 @@ impl App {
             selected_mcp: None,
             new_mcp: String::new(),
             command_text: String::new(),
+            command_loaded: String::new(),
             env_text: String::new(),
             headers_text: String::new(),
             oauth_enabled: true,
@@ -483,17 +487,19 @@ impl App {
             return;
         }
         self.command_text.clear();
+        self.command_loaded.clear();
         self.env_text.clear();
         self.headers_text.clear();
         self.oauth_enabled = true;
         if let Some(name) = &self.selected_mcp {
             if let Some(s) = self.config.mcp.servers.get(name) {
-                self.command_text = s.command.as_ref().map(|c| c.join(" ")).unwrap_or_default();
+                self.command_text = s.command.as_deref().map(model::join_command).unwrap_or_default();
                 self.env_text = model::format_kv(&s.environment);
                 self.headers_text = model::format_kv(&s.headers);
                 self.oauth_enabled = !matches!(s.oauth, Some(Value::Bool(false)));
             }
         }
+        self.command_loaded = self.command_text.clone();
         self.mcp_loaded = self.selected_mcp.clone();
     }
 
@@ -1295,11 +1301,14 @@ impl App {
                                 s.cwd = None;
                                 s.environment.clear();
                                 self.command_text.clear();
+                                self.command_loaded.clear();
                                 self.env_text.clear();
                             } else {
                                 s.url = None;
                                 s.headers.clear();
                                 s.oauth = None;
+                                self.command_text.clear();
+                                self.command_loaded.clear();
                                 self.headers_text.clear();
                                 self.oauth_enabled = true;
                             }
@@ -1345,8 +1354,11 @@ impl App {
                                     .desired_width(420.0)
                                     .font(egui::TextStyle::Monospace),
                             );
-                            let args = model::split_command(&self.command_text);
-                            s.command = if args.is_empty() { None } else { Some(args) };
+                            if self.command_text != self.command_loaded {
+                                let args = model::split_command(&self.command_text);
+                                s.command = if args.is_empty() { None } else { Some(args) };
+                                self.command_loaded = self.command_text.clone();
+                            }
                             ui.end_row();
 
                             ui.label(t(lang, "mcp.field.cwd"));
