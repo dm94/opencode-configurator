@@ -15,13 +15,17 @@ impl App {
         self.mcp_edit.env_text.clear();
         self.mcp_edit.headers_text.clear();
         self.mcp_edit.oauth_enabled = true;
-        if let Some(name) = &self.mcp_edit.selected {
-            if let Some(s) = self.config.mcp.servers.get(name) {
-                self.mcp_edit.command_text = s.command.as_deref().map(model::join_command).unwrap_or_default();
-                self.mcp_edit.env_text = model::format_kv(&s.environment);
-                self.mcp_edit.headers_text = model::format_kv(&s.headers);
-                self.mcp_edit.oauth_enabled = !matches!(s.oauth, Some(Value::Bool(false)));
-            }
+        if let Some(name) = &self.mcp_edit.selected
+            && let Some(s) = self.config.mcp.servers.get(name)
+        {
+            self.mcp_edit.command_text = s
+                .command
+                .as_deref()
+                .map(model::join_command)
+                .unwrap_or_default();
+            self.mcp_edit.env_text = model::format_kv(&s.environment);
+            self.mcp_edit.headers_text = model::format_kv(&s.headers);
+            self.mcp_edit.oauth_enabled = !matches!(s.oauth, Some(Value::Bool(false)));
         }
         self.mcp_edit.command_loaded = self.mcp_edit.command_text.clone();
         self.mcp_edit.loaded = self.mcp_edit.selected.clone();
@@ -37,7 +41,10 @@ impl App {
         } else if self.config.mcp.servers.contains_key(&id) {
             self.set_status(StatusKind::Err, f(lang, "mcp.err_exists", &[&id]));
         } else {
-            self.config.mcp.servers.insert(id.clone(), McpServer::default());
+            self.config
+                .mcp
+                .servers
+                .insert(id.clone(), McpServer::default());
             self.mcp_edit.selected = Some(id.clone());
             self.mcp_edit.loaded = None;
             self.mcp_edit.new_mcp.clear();
@@ -54,30 +61,40 @@ impl App {
             .show_inside(ui, |ui| {
                 ui.add_space(8.0);
                 ui.strong(t(lang, "mcp.title"));
-                ui.label(egui::RichText::new(t(lang, "mcp.store_hint")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "mcp.store_hint"))
+                        .weak()
+                        .small(),
+                );
                 ui.add_space(6.0);
                 let list_h = (ui.available_height() - 110.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                    let names: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
-                    if names.is_empty() {
-                        ui.label(egui::RichText::new(t(lang, "mcp.empty")).weak());
-                    }
-                    for name in names {
-                        let s = &self.config.mcp.servers[&name];
-                        let flag = if s.disabled == Some(true) {
-                            t(lang, "mcp.disabled_tag")
-                        } else {
-                            ""
-                        };
-                        let label = format!("{name}  ·  {}{flag}", mcp_kind_label(lang, &s.kind));
-                        if ui
-                            .selectable_label(self.mcp_edit.selected.as_deref() == Some(name.as_str()), label)
-                            .clicked()
-                        {
-                            self.mcp_edit.selected = Some(name);
+                egui::ScrollArea::vertical()
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        let names: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
+                        if names.is_empty() {
+                            ui.label(egui::RichText::new(t(lang, "mcp.empty")).weak());
                         }
-                    }
-                });
+                        for name in names {
+                            let s = &self.config.mcp.servers[&name];
+                            let flag = if s.disabled == Some(true) {
+                                t(lang, "mcp.disabled_tag")
+                            } else {
+                                ""
+                            };
+                            let label =
+                                format!("{name}  ·  {}{flag}", mcp_kind_label(lang, &s.kind));
+                            if ui
+                                .selectable_label(
+                                    self.mcp_edit.selected.as_deref() == Some(name.as_str()),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                self.mcp_edit.selected = Some(name);
+                            }
+                        }
+                    });
                 ui.separator();
                 ui.label(t(lang, "mcp.new"));
                 ui.horizontal(|ui| {
@@ -115,7 +132,9 @@ impl App {
             let users: Vec<String> = self
                 .agent_entries()
                 .iter()
-                .filter(|e| e.agent.disabled != Some(true) && model::agent_can_use_mcp(&e.agent, &name))
+                .filter(|e| {
+                    e.agent.disabled != Some(true) && model::agent_can_use_mcp(&e.agent, &name)
+                })
                 .map(|e| e.label.clone())
                 .collect();
             let del_id = format!("mcp:{name}");
@@ -214,7 +233,10 @@ impl App {
 
                             ui.label(t(lang, "mcp.field.oauth"));
                             if ui
-                                .checkbox(&mut self.mcp_edit.oauth_enabled, t(lang, "mcp.oauth_hint"))
+                                .checkbox(
+                                    &mut self.mcp_edit.oauth_enabled,
+                                    t(lang, "mcp.oauth_hint"),
+                                )
                                 .changed()
                             {
                                 if self.mcp_edit.oauth_enabled {
@@ -259,7 +281,10 @@ impl App {
 
                         ui.label(t(lang, "mcp.field.disabled"));
                         let mut disabled = s.disabled == Some(true);
-                        if ui.checkbox(&mut disabled, t(lang, "mcp.disabled_hint")).changed() {
+                        if ui
+                            .checkbox(&mut disabled, t(lang, "mcp.disabled_hint"))
+                            .changed()
+                        {
                             s.disabled = if disabled { Some(true) } else { None };
                         }
                         ui.end_row();
@@ -297,16 +322,28 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(t(lang, "mcp.usage")).strong());
                 if users.is_empty() {
-                    ui.label(egui::RichText::new(t(lang, "mcp.used_by_none")).weak().small());
+                    ui.label(
+                        egui::RichText::new(t(lang, "mcp.used_by_none"))
+                            .weak()
+                            .small(),
+                    );
                 } else {
                     ui.label(
                         egui::RichText::new(f(lang, "mcp.used_by", &[&users.join(", ")])).small(),
                     );
                 }
                 if server_names.len() > 1 || self.config.agents.is_empty() {
-                    ui.label(egui::RichText::new(t(lang, "mcp.usage_hint")).weak().small());
+                    ui.label(
+                        egui::RichText::new(t(lang, "mcp.usage_hint"))
+                            .weak()
+                            .small(),
+                    );
                 }
-                ui.label(egui::RichText::new(t(lang, "mcp.secret_hint")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "mcp.secret_hint"))
+                        .weak()
+                        .small(),
+                );
             });
 
             if delete_server {

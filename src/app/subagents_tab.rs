@@ -10,15 +10,25 @@ impl App {
         let entries = self.agent_entries();
         let mut targets: Vec<String> = Vec::new();
         for e in &entries {
-            if matches!(e.agent.mode.as_deref(), Some("subagent" | "all")) && !targets.contains(&e.id) {
+            if matches!(e.agent.mode.as_deref(), Some("subagent" | "all"))
+                && !targets.contains(&e.id)
+            {
                 targets.push(e.id.clone());
             }
         }
 
         egui::ScrollArea::both().show(ui, |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(t(lang, "sub.title")).strong().size(18.0));
-            ui.label(egui::RichText::new(t(lang, "sub.short_hint")).weak().small());
+            ui.label(
+                egui::RichText::new(t(lang, "sub.title"))
+                    .strong()
+                    .size(18.0),
+            );
+            ui.label(
+                egui::RichText::new(t(lang, "sub.short_hint"))
+                    .weak()
+                    .small(),
+            );
             ui.add_space(4.0);
             egui::CollapsingHeader::new(egui::RichText::new(t(lang, "sub.how")).weak().small())
                 .id_salt("sub_how")
@@ -61,7 +71,12 @@ impl App {
                             let mut sel = cur.clone();
                             let id = format!("sa_{}_{tgt}", e.label);
                             if effect_combo(ui, &id, &mut sel, lang) {
-                                model::set_rule(&mut a.permissions, "subagent", tgt, sel.as_deref());
+                                model::set_rule(
+                                    &mut a.permissions,
+                                    "subagent",
+                                    tgt,
+                                    sel.as_deref(),
+                                );
                                 changed = true;
                             }
                         }

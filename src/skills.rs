@@ -1,4 +1,4 @@
-use crate::i18n::{f, Lang};
+use crate::i18n::{Lang, f};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,23 +78,23 @@ pub fn parse_skill(content: &str) -> (SkillDoc, bool) {
     let mut doc = SkillDoc::default();
     let mut autoinvoke = true;
     let mut body_start = 0;
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(end) = lines.iter().skip(1).position(|l| l.trim() == "---") {
-            let end = end + 1;
-            for line in &lines[1..end] {
-                let t = line.trim();
-                if let Some(v) = t.strip_prefix("name:") {
-                    doc.name = unquote(v);
-                } else if let Some(v) = t.strip_prefix("description:") {
-                    doc.description = unquote(v);
-                } else if let Some((_, v)) = t.split_once("opencode/autoinvoke:") {
-                    autoinvoke = v.trim() != "false";
-                } else if let Some(v) = t.strip_prefix("disable-model-invocation:") {
-                    autoinvoke = v.trim() != "true";
-                }
+    if lines.first().map(|l| l.trim()) == Some("---")
+        && let Some(end) = lines.iter().skip(1).position(|l| l.trim() == "---")
+    {
+        let end = end + 1;
+        for line in &lines[1..end] {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("name:") {
+                doc.name = unquote(v);
+            } else if let Some(v) = t.strip_prefix("description:") {
+                doc.description = unquote(v);
+            } else if let Some((_, v)) = t.split_once("opencode/autoinvoke:") {
+                autoinvoke = v.trim() != "false";
+            } else if let Some(v) = t.strip_prefix("disable-model-invocation:") {
+                autoinvoke = v.trim() != "true";
             }
-            body_start = end + 1;
         }
+        body_start = end + 1;
     }
     let body = if body_start < lines.len() {
         lines[body_start..].join("\n")
@@ -108,7 +108,10 @@ pub fn parse_skill(content: &str) -> (SkillDoc, bool) {
 pub fn render_skill(doc: &SkillDoc, autoinvoke: bool) -> String {
     let mut out = String::from("---\n");
     out.push_str(&format!("name: {}\n", yaml_scalar(doc.name.trim())));
-    out.push_str(&format!("description: {}\n", yaml_scalar(doc.description.trim())));
+    out.push_str(&format!(
+        "description: {}\n",
+        yaml_scalar(doc.description.trim())
+    ));
     if !autoinvoke {
         out.push_str("disable-model-invocation: true\n");
     }
@@ -118,10 +121,23 @@ pub fn render_skill(doc: &SkillDoc, autoinvoke: bool) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn read_skill(path: &Path, lang: Lang) -> Result<(SkillDoc, bool), String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
-    Ok(parse_skill(&raw))
+    let (doc, autoinvoke, _) = read_skill_raw(path, lang)?;
+    Ok((doc, autoinvoke))
+}
+
+/// Read a skill file and also return its exact text.
+pub fn read_skill_raw(path: &Path, lang: Lang) -> Result<(SkillDoc, bool, String), String> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        f(
+            lang,
+            "err.read",
+            &[&path.display().to_string(), &e.to_string()],
+        )
+    })?;
+    let (doc, autoinvoke) = parse_skill(&raw);
+    Ok((doc, autoinvoke, raw))
 }
 
 pub fn resolve_source(base_dir: &Path, source: &str) -> Option<PathBuf> {
@@ -163,10 +179,11 @@ fn scan_dir(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<String, S
             } else {
                 scan_dir(&path, source, depth + 1, out);
             }
-        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                insert_skill(stem, &path, source, out);
-            }
+        } else if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("md")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            insert_skill(stem, &path, source, out);
         }
     }
 }
@@ -175,7 +192,11 @@ fn insert_skill(id: &str, path: &Path, source: &str, out: &mut BTreeMap<String, 
     let (doc, autoinvoke) = fs::read_to_string(path)
         .map(|raw| parse_skill(&raw))
         .unwrap_or_default();
-    let name = if doc.name.is_empty() { id.to_string() } else { doc.name };
+    let name = if doc.name.is_empty() {
+        id.to_string()
+    } else {
+        doc.name
+    };
     out.insert(
         id.to_string(),
         SkillInfo {
@@ -191,10 +212,19 @@ fn insert_skill(id: &str, path: &Path, source: &str, out: &mut BTreeMap<String, 
 
 /// Find skills in the global dir, the project `.opencode/skills` dir and the config `skills` entries.
 /// Later sources override earlier ones with the same ID.
-pub fn discover_skills(base_dir: &Path, global_dir: &Path, extra_sources: &[String]) -> Vec<SkillInfo> {
+pub fn discover_skills(
+    base_dir: &Path,
+    global_dir: &Path,
+    extra_sources: &[String],
+) -> Vec<SkillInfo> {
     let mut map: BTreeMap<String, SkillInfo> = BTreeMap::new();
     scan_dir(&global_dir.join("skills"), "global", 0, &mut map);
-    scan_dir(&base_dir.join(".opencode").join("skills"), "proyecto", 0, &mut map);
+    scan_dir(
+        &base_dir.join(".opencode").join("skills"),
+        "proyecto",
+        0,
+        &mut map,
+    );
     for src in extra_sources {
         if let Some(path) = resolve_source(base_dir, src) {
             scan_dir(&path, src.trim(), 0, &mut map);
@@ -207,7 +237,9 @@ pub fn discover_skills(base_dir: &Path, global_dir: &Path, extra_sources: &[Stri
 pub fn valid_skill_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !id.starts_with('-')
         && !id.ends_with('-')
         && !id.contains("--")
@@ -233,10 +265,14 @@ pub fn create_skill(
             &[id, &path.display().to_string()],
         ));
     }
-    fs::create_dir_all(&dir)
-        .map_err(|e| f(lang, "err.create_dir", &[&dir.display().to_string(), &e.to_string()]))?;
-    fs::write(&path, render_skill(doc, autoinvoke))
-        .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        f(
+            lang,
+            "err.create_dir",
+            &[&dir.display().to_string(), &e.to_string()],
+        )
+    })?;
+    crate::fsutil::atomic_write(&path, &render_skill(doc, autoinvoke), lang)?;
     Ok(path)
 }
 
@@ -309,7 +345,11 @@ mod tests {
             "---\nname: Git Release\ndescription: Project version\n---\nBody",
         )
         .unwrap();
-        fs::write(skills.join("review.md"), "---\ndescription: Review code\n---\nBody").unwrap();
+        fs::write(
+            skills.join("review.md"),
+            "---\ndescription: Review code\n---\nBody",
+        )
+        .unwrap();
         fs::write(
             skills.join("teams").join("deploy").join("SKILL.md"),
             "---\ndescription: Deploy app\n---\nBody",
@@ -320,9 +360,20 @@ mod tests {
             "---\ndescription: Global version\n---\nBody",
         )
         .unwrap();
-        fs::write(base.join("team-skills").join("extra.md"), "---\ndescription: Extra\n---\n").unwrap();
+        fs::write(
+            base.join("team-skills").join("extra.md"),
+            "---\ndescription: Extra\n---\n",
+        )
+        .unwrap();
 
-        let found = discover_skills(&base, &global, &["./team-skills".to_string(), "https://example.com/skills/".to_string()]);
+        let found = discover_skills(
+            &base,
+            &global,
+            &[
+                "./team-skills".to_string(),
+                "https://example.com/skills/".to_string(),
+            ],
+        );
         let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["deploy", "extra", "git-release", "review"]);
         let git = found.iter().find(|s| s.id == "git-release").unwrap();
@@ -338,7 +389,11 @@ mod tests {
         assert!(!valid_skill_id("Git Release"));
         assert!(!valid_skill_id("-bad"));
         let root = std::env::temp_dir().join(format!("occ-create-{}", std::process::id()));
-        let doc = SkillDoc { name: "Demo".into(), description: "Demo skill".into(), body: "Do it".into() };
+        let doc = SkillDoc {
+            name: "Demo".into(),
+            description: "Demo skill".into(),
+            body: "Do it".into(),
+        };
         let lang = Lang::from_system();
         let path = create_skill(&root, "demo", &doc, true, lang).unwrap();
         assert!(path.exists());

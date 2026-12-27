@@ -32,10 +32,7 @@ impl App {
         };
         self.config.agents.insert(id.to_string(), a);
         self.agent_edit.selected = Some(AgentKey::Config(id.to_string()));
-        self.set_status(
-            StatusKind::Ok,
-            f(lang, "agents.builtin_added", &[id]),
-        );
+        self.set_status(StatusKind::Ok, f(lang, "agents.builtin_added", &[id]));
     }
 
     pub(super) fn agents_tab(&mut self, ui: &mut egui::Ui) {
@@ -49,37 +46,54 @@ impl App {
             .show_inside(ui, |ui| {
                 ui.add_space(8.0);
                 ui.strong(t(lang, "agents.title"));
-                ui.label(egui::RichText::new(t(lang, "agents.select_hint")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "agents.select_hint"))
+                        .weak()
+                        .small(),
+                );
                 ui.add_space(6.0);
                 let list_h = (ui.available_height() - 190.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                    let entries = self.agent_entries();
-                    if entries.is_empty() {
-                        ui.label(egui::RichText::new(t(lang, "agents.empty")).weak());
-                    }
-                    let mut header_cfg = false;
-                    let mut header_file = false;
-                    for e in entries {
-                        let mode = e.agent.mode.clone().unwrap_or_else(|| "primary".into());
-                        let is_cfg = matches!(e.key, AgentKey::Config(_));
-                        if is_cfg && !header_cfg {
-                            header_cfg = true;
-                            ui.label(egui::RichText::new(t(lang, "agents.group_config")).weak().small());
+                egui::ScrollArea::vertical()
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        let entries = self.agent_entries();
+                        if entries.is_empty() {
+                            ui.label(egui::RichText::new(t(lang, "agents.empty")).weak());
                         }
-                        if !is_cfg && !header_file {
-                            header_file = true;
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new(t(lang, "agents.group_files")).weak().small());
+                        let mut header_cfg = false;
+                        let mut header_file = false;
+                        for e in entries {
+                            let mode = e.agent.mode.clone().unwrap_or_else(|| "primary".into());
+                            let is_cfg = matches!(e.key, AgentKey::Config(_));
+                            if is_cfg && !header_cfg {
+                                header_cfg = true;
+                                ui.label(
+                                    egui::RichText::new(t(lang, "agents.group_config"))
+                                        .weak()
+                                        .small(),
+                                );
+                            }
+                            if !is_cfg && !header_file {
+                                header_file = true;
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(t(lang, "agents.group_files"))
+                                        .weak()
+                                        .small(),
+                                );
+                            }
+                            let label = format!("{}  ·  {}", e.label, mode_label(lang, &mode));
+                            if ui
+                                .selectable_label(
+                                    self.agent_edit.selected.as_ref() == Some(&e.key),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                self.agent_edit.selected = Some(e.key);
+                            }
                         }
-                        let label = format!("{}  ·  {}", e.label, mode_label(lang, &mode));
-                        if ui
-                            .selectable_label(self.agent_edit.selected.as_ref() == Some(&e.key), label)
-                            .clicked()
-                        {
-                            self.agent_edit.selected = Some(e.key);
-                        }
-                    }
-                });
+                    });
                 ui.separator();
                 ui.label(t(lang, "agents.new"));
                 ui.horizontal(|ui| {
@@ -127,9 +141,7 @@ impl App {
                             }
                         });
                     } else {
-                        ui.label(
-                            egui::RichText::new(t(lang, "agents.none_selected")).weak(),
-                        );
+                        ui.label(egui::RichText::new(t(lang, "agents.none_selected")).weak());
                     }
                 });
                 return;
@@ -229,10 +241,16 @@ impl App {
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(t(lang, "agents.field.description"));
-                        opt_text(ui, &mut a.description, t(lang, "agents.description_hint"), 420.0);
+                        opt_text(
+                            ui,
+                            &mut a.description,
+                            t(lang, "agents.description_hint"),
+                            420.0,
+                        );
                         ui.end_row();
 
-                        ui.label(t(lang, "agents.field.mode")).on_hover_text(t(lang, "agents.mode_hint"));
+                        ui.label(t(lang, "agents.field.mode"))
+                            .on_hover_text(t(lang, "agents.mode_hint"));
                         let mut mode = a.mode.clone().unwrap_or_else(|| "primary".into());
                         if !["primary", "subagent", "all"].contains(&mode.as_str()) {
                             mode = "primary".into();
@@ -242,7 +260,11 @@ impl App {
                             .width(230.0)
                             .show_ui(ui, |ui| {
                                 for m in ["primary", "subagent", "all"] {
-                                    ui.selectable_value(&mut mode, m.to_string(), mode_label(lang, m));
+                                    ui.selectable_value(
+                                        &mut mode,
+                                        m.to_string(),
+                                        mode_label(lang, m),
+                                    );
                                 }
                             })
                             .response
@@ -341,10 +363,8 @@ impl App {
                     for srv in &servers {
                         let action = model::mcp_action(srv);
                         let mut allowed = model::agent_can_use_mcp(&a, srv);
-                        let text = format!(
-                            "{srv}   ·   {}",
-                            f(lang, "agents.mcp_action", &[&action])
-                        );
+                        let text =
+                            format!("{srv}   ·   {}", f(lang, "agents.mcp_action", &[&action]));
                         if ui
                             .checkbox(&mut allowed, text)
                             .on_hover_text(t(lang, "agents.mcp_hover"))
@@ -376,12 +396,22 @@ impl App {
                         let mut sel = cur.clone();
                         ui.horizontal(|ui| {
                             ui.label(format!("{}  ({})", sk.id, sk.name));
-                            if effect_combo(ui, &format!("skill_{name}_{}", sk.id), &mut sel, lang) {
-                                model::set_rule(&mut a.permissions, "skill", &sk.id, sel.as_deref());
+                            if effect_combo(ui, &format!("skill_{name}_{}", sk.id), &mut sel, lang)
+                            {
+                                model::set_rule(
+                                    &mut a.permissions,
+                                    "skill",
+                                    &sk.id,
+                                    sel.as_deref(),
+                                );
                             }
                         });
                     }
-                    ui.label(egui::RichText::new(t(lang, "agents.skills_hint")).weak().small());
+                    ui.label(
+                        egui::RichText::new(t(lang, "agents.skills_hint"))
+                            .weak()
+                            .small(),
+                    );
                 });
 
                 egui::CollapsingHeader::new(format!(
@@ -424,7 +454,10 @@ impl App {
                     let actions = rule_action_options(&servers);
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("new_rule_action")
-                            .selected_text(rule_action_label(lang, &self.agent_edit.new_rule_action))
+                            .selected_text(rule_action_label(
+                                lang,
+                                &self.agent_edit.new_rule_action,
+                            ))
                             .width(190.0)
                             .show_ui(ui, |ui| {
                                 for act in &actions {
@@ -472,10 +505,9 @@ impl App {
                                     self.agent_edit.new_rule_action.clear();
                                     self.agent_edit.new_rule_resource.clear();
                                 }
-                                Err(()) => self.set_status(
-                                    StatusKind::Err,
-                                    t(lang, "agents.rule_err"),
-                                ),
+                                Err(()) => {
+                                    self.set_status(StatusKind::Err, t(lang, "agents.rule_err"))
+                                }
                             }
                         }
                     });
@@ -508,10 +540,7 @@ impl App {
                 match &key {
                     AgentKey::Config(id) => {
                         self.config.agents.remove(id);
-                        self.set_status(
-                            StatusKind::Info,
-                            f(lang, "agents.deleted_config", &[id]),
-                        );
+                        self.set_status(StatusKind::Info, f(lang, "agents.deleted_config", &[id]));
                     }
                     AgentKey::File(p) => match super::disk::delete_agent_file(p, lang) {
                         Ok(()) => self.set_status(

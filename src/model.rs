@@ -1,4 +1,4 @@
-use crate::i18n::{f, Lang};
+use crate::i18n::{Lang, f};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -16,7 +16,11 @@ pub struct Rule {
 }
 
 impl Rule {
-    pub fn new(action: impl Into<String>, resource: impl Into<String>, effect: impl Into<String>) -> Self {
+    pub fn new(
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        effect: impl Into<String>,
+    ) -> Self {
         Rule {
             action: action.into(),
             resource: resource.into(),
@@ -53,7 +57,7 @@ pub struct Agent {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServer {
     #[serde(rename = "type")]
     pub kind: String,
@@ -103,7 +107,7 @@ impl Default for McpServer {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct McpConfig {
     #[serde(default)]
     pub servers: BTreeMap<String, McpServer>,
@@ -133,6 +137,22 @@ pub struct Config {
     pub default_agent: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// Exact file text that was loaded from disk (or `None` if the file did not exist).
+    #[serde(skip)]
+    pub disk_raw: Option<String>,
+}
+
+/// Equality of the edited configuration. Disk bookkeeping fields are ignored.
+impl PartialEq for Config {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.agents == other.agents
+            && self.mcp == other.mcp
+            && self.skills == other.skills
+            && self.permissions == other.permissions
+            && self.default_agent == other.default_agent
+            && self.extra == other.extra
+    }
 }
 
 impl Config {
@@ -148,15 +168,28 @@ impl Config {
         if !path.exists() {
             return Ok(Config::new());
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
+        let raw = fs::read_to_string(path).map_err(|e| {
+            f(
+                lang,
+                "err.read",
+                &[&path.display().to_string(), &e.to_string()],
+            )
+        })?;
         let clean = strip_jsonc(&raw);
         if clean.trim().is_empty() {
-            return Ok(Config::new());
+            let mut cfg = Config::new();
+            cfg.disk_raw = Some(raw);
+            return Ok(cfg);
         }
-        let mut cfg: Config = serde_json::from_str(&clean)
-            .map_err(|e| f(lang, "err.json", &[&path.display().to_string(), &e.to_string()]))?;
+        let mut cfg: Config = serde_json::from_str(&clean).map_err(|e| {
+            f(
+                lang,
+                "err.json",
+                &[&path.display().to_string(), &e.to_string()],
+            )
+        })?;
         cfg.migrate_legacy_mcp();
+        cfg.disk_raw = Some(raw);
         Ok(cfg)
     }
 
@@ -164,37 +197,423 @@ impl Config {
     pub fn migrate_legacy_mcp(&mut self) {
         let keys: Vec<String> = self.mcp.extra.keys().cloned().collect();
         for key in keys {
-            let Some(v) = self.mcp.extra.get(&key) else { continue };
-            let is_server = v
-                .as_object()
-                .is_some_and(|o| matches!(o.get("type").and_then(Value::as_str), Some("local" | "remote")));
+            let Some(v) = self.mcp.extra.get(&key) else {
+                continue;
+            };
+            let is_server = v.as_object().is_some_and(|o| {
+                matches!(
+                    o.get("type").and_then(Value::as_str),
+                    Some("local" | "remote")
+                )
+            });
             if !is_server {
                 continue;
             }
-            let Ok(mut srv) = serde_json::from_value::<McpServer>(v.clone()) else { continue };
-            if let Some(enabled) = srv.extra.remove("enabled") {
-                if enabled == Value::Bool(false) && srv.disabled.is_none() {
-                    srv.disabled = Some(true);
-                }
+            let Ok(mut srv) = serde_json::from_value::<McpServer>(v.clone()) else {
+                continue;
+            };
+            if let Some(enabled) = srv.extra.remove("enabled")
+                && enabled == Value::Bool(false)
+                && srv.disabled.is_none()
+            {
+                srv.disabled = Some(true);
             }
             self.mcp.extra.remove(&key);
             self.mcp.servers.entry(key).or_insert(srv);
         }
     }
 
-    pub fn save(&self, path: &Path, lang: Lang) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| f(lang, "err.create_dir", &[&parent.display().to_string(), &e.to_string()]))?;
-            }
+    /// Text that `save` will write for this configuration, keeping JSONC comments of
+    /// top-level keys that did not change.
+    pub fn render(&self, lang: Lang) -> Result<String, String> {
+        let value =
+            serde_json::to_value(self).map_err(|e| f(lang, "err.serialize", &[&e.to_string()]))?;
+        if let Some(original) = &self.disk_raw
+            && let Some(merged) = merge_jsonc(original, &value)
+        {
+            return Ok(merged);
         }
-        let mut text = serde_json::to_string_pretty(self)
+        let mut text = serde_json::to_string_pretty(&value)
             .map_err(|e| f(lang, "err.serialize", &[&e.to_string()]))?;
         text.push('\n');
-        fs::write(path, text)
-            .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))
+        Ok(text)
     }
+
+    pub fn save(&mut self, path: &Path, lang: Lang) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                f(
+                    lang,
+                    "err.create_dir",
+                    &[&parent.display().to_string(), &e.to_string()],
+                )
+            })?;
+        }
+        let text = self.render(lang)?;
+        crate::fsutil::backup_file(path, lang)?;
+        crate::fsutil::atomic_write(path, &text, lang)?;
+        self.disk_raw = Some(text);
+        Ok(())
+    }
+
+    /// Check fields against the rules of the current OpenCode schema.
+    /// Returns `(field path, localized message)` pairs.
+    pub fn validate(&self, lang: Lang) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Some(schema) = &self.schema
+            && !(schema.starts_with("https://") || schema.starts_with("http://"))
+        {
+            out.push(("$schema".into(), f(lang, "validation.schema", &[])));
+        }
+        for (id, a) in &self.agents {
+            if let Some(mode) = &a.mode
+                && !matches!(mode.as_str(), "primary" | "subagent" | "all")
+            {
+                let path = format!("agents.{id}.mode");
+                out.push((path, f(lang, "validation.mode", &[id, mode])));
+            }
+            if let Some(steps) = a.steps
+                && (steps == 0 || steps > 200)
+            {
+                let path = format!("agents.{id}.steps");
+                out.push((path, f(lang, "validation.steps", &[id])));
+            }
+            for (i, r) in a.permissions.iter().enumerate() {
+                let path = format!("agents.{id}.permissions[{i}]");
+                if !matches!(r.effect.as_str(), "allow" | "ask" | "deny") {
+                    out.push((
+                        path.clone(),
+                        f(lang, "validation.rule_effect", &[id, &r.effect]),
+                    ));
+                }
+                if r.action.trim().is_empty() || r.resource.trim().is_empty() {
+                    out.push((path, f(lang, "validation.rule_action", &[id])));
+                }
+            }
+        }
+        for (name, s) in &self.mcp.servers {
+            if !matches!(s.kind.as_str(), "local" | "remote") {
+                let path = format!("mcp.servers.{name}.type");
+                out.push((path, f(lang, "validation.mcp_kind", &[name, &s.kind])));
+            } else if s.kind == "local" {
+                let empty = s
+                    .command
+                    .as_ref()
+                    .is_none_or(|c| c.is_empty() || c[0].trim().is_empty());
+                if empty {
+                    let path = format!("mcp.servers.{name}.command");
+                    out.push((path, f(lang, "validation.mcp_command", &[name])));
+                }
+            } else if s.url.as_deref().is_none_or(|u| {
+                !(u.starts_with("https://") || u.starts_with("http://")) || u.len() <= 8
+            }) {
+                let path = format!("mcp.servers.{name}.url");
+                out.push((path, f(lang, "validation.mcp_url", &[name])));
+            }
+        }
+        for (i, src) in self.skills.iter().enumerate() {
+            let t = src.trim();
+            let url = t.starts_with("https://") || t.starts_with("http://");
+            if t.is_empty() || (url && t.len() <= 8) {
+                let path = format!("skills[{i}]");
+                out.push((path, f(lang, "validation.skill_source", &[&i.to_string()])));
+            }
+        }
+        if let Some(d) = &self.default_agent {
+            let builtin = matches!(d.as_str(), "build" | "plan" | "general" | "explore");
+            if !builtin && !self.agents.contains_key(d) {
+                out.push((
+                    "default_agent".into(),
+                    f(lang, "validation.default_agent", &[d]),
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// Update an original JSONC text with the values of `new_value`, keeping the raw text
+/// (including comments and formatting) of every top-level key whose value did not change.
+/// Returns `None` when the original text cannot be parsed as a top-level object.
+pub fn merge_jsonc(original: &str, new_value: &Value) -> Option<String> {
+    let new_obj = new_value.as_object()?;
+    let brace = find_first_brace(original)?;
+    struct Entry {
+        key: String,
+        leading: String,
+        raw: String,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut pos = brace + 1;
+    let tail: String;
+    loop {
+        let lead_start = pos;
+        pos = skip_trivia(original, pos)?;
+        if pos >= original.len() {
+            return None;
+        }
+        if original[pos..].starts_with('}') {
+            tail = original[pos..].to_string();
+            break;
+        }
+        if !original[pos..].starts_with('"') {
+            return None;
+        }
+        let key_start = pos;
+        let key_end = scan_string(original, pos)?;
+        let key: String = serde_json::from_str(&original[key_start..key_end]).ok()?;
+        pos = skip_trivia(original, key_end)?;
+        if !original[pos..].starts_with(':') {
+            return None;
+        }
+        pos = skip_trivia(original, pos + 1)?;
+        let val_start = pos;
+        let val_end = scan_value(original, val_start)?;
+        entries.push(Entry {
+            key,
+            leading: original[lead_start..key_start].to_string(),
+            raw: original[key_start..val_end].to_string(),
+        });
+        pos = skip_trivia(original, val_end)?;
+        if original[pos..].starts_with(',') {
+            pos += 1;
+        } else if original[pos..].starts_with('}') {
+            tail = original[pos..].to_string();
+            break;
+        } else {
+            return None;
+        }
+    }
+    let indent = entries
+        .first()
+        .and_then(|e| e.leading.rsplit('\n').next())
+        .filter(|s| !s.trim().is_empty() && s.chars().all(|c| c == ' ' || c == '\t'))
+        .unwrap_or("  ")
+        .to_string();
+    let default_leading = format!("\n{indent}");
+    let mut parts: Vec<String> = Vec::new();
+    for (key, value) in new_obj {
+        let original_entry = entries.iter().find(|e| &e.key == key).filter(|e| {
+            entry_value(&e.raw)
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .as_ref()
+                == Some(value)
+        });
+        if let Some(e) = original_entry {
+            parts.push(format!("{}{}", e.leading, e.raw));
+        } else {
+            let leading = entries
+                .iter()
+                .find(|e| &e.key == key)
+                .map(|e| e.leading.clone())
+                .unwrap_or_else(|| default_leading.clone());
+            let key_json = serde_json::to_string(key).ok()?;
+            let pretty = serde_json::to_string_pretty(value).ok()?;
+            let mut indented = pretty
+                .lines()
+                .enumerate()
+                .map(|(i, l)| {
+                    if i == 0 {
+                        l.to_string()
+                    } else {
+                        format!("{indent}{l}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            indented = format!("{key_json}: {indented}");
+            parts.push(format!("{leading}{indented}"));
+        }
+    }
+    let mut out = String::new();
+    out.push_str(&original[..=brace]);
+    out.push_str(&parts.join(","));
+    if !parts.is_empty() && !tail.starts_with('\n') && !tail.starts_with("\r") {
+        out.push('\n');
+    }
+    out.push_str(&tail);
+    Some(out)
+}
+
+/// Raw JSON value text after the key of a top-level entry.
+fn entry_value(raw: &str) -> Option<String> {
+    let after_key = scan_string(raw, 0)?;
+    let colon = raw[after_key..].find(':')? + after_key;
+    Some(raw[colon + 1..].to_string())
+}
+
+fn find_first_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = scan_string(s, i)?,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'{' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Index after the closing quote of the JSON string that starts at `start`.
+fn scan_string(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Skip whitespace and comments from `pos`.
+fn skip_trivia(s: &str, mut pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos += 2;
+            let mut closed = false;
+            while pos + 1 < bytes.len() {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    closed = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        return Some(pos);
+    }
+}
+
+/// End index (exclusive) of the JSON value that starts at `pos`.
+fn scan_value(s: &str, pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = pos;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => i = scan_string(s, i)?,
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => return Some(i),
+            b'/' if i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') => {
+                i = skip_trivia(s, i)?;
+            }
+            _ => i += 1,
+        }
+        // Only tolerate trivia directly outside a nested structure.
+    }
+    None
+}
+
+/// Line diff between two texts: unchanged lines start with two spaces, removed with `- `,
+/// added with `+ `.
+pub fn diff_lines(old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    // Simple LCS table; configurations are small.
+    if n.saturating_mul(m) > 4_000_000 {
+        let mut out = String::new();
+        for l in &a {
+            out.push_str("- ");
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &b {
+            out.push_str("+ ");
+            out.push_str(l);
+            out.push('\n');
+        }
+        return out;
+    }
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push_str("  ");
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+            j += 1;
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            out.push_str("- ");
+            out.push_str(a[i]);
+            out.push('\n');
+            i += 1;
+        } else {
+            out.push_str("+ ");
+            out.push_str(b[j]);
+            out.push('\n');
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push_str("- ");
+        out.push_str(a[i]);
+        out.push('\n');
+        i += 1;
+    }
+    while j < m {
+        out.push_str("+ ");
+        out.push_str(b[j]);
+        out.push('\n');
+        j += 1;
+    }
+    out
 }
 
 /// Strip `//` and `/* */` comments and trailing commas, keeping strings intact.
@@ -258,10 +677,10 @@ pub fn strip_jsonc(input: &str) -> String {
 /// Whole-value wildcard match: `*` = any run of characters, `?` = one character.
 pub fn wildcard_match(pattern: &str, value: &str) -> bool {
     // opencode: a shell pattern ending in " *" also matches the bare command.
-    if let Some(prefix) = pattern.strip_suffix(" *") {
-        if value == prefix {
-            return true;
-        }
+    if let Some(prefix) = pattern.strip_suffix(" *")
+        && value == prefix
+    {
+        return true;
     }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
@@ -309,7 +728,13 @@ pub fn set_rule(rules: &mut Vec<Rule>, action: &str, resource: &str, effect: Opt
 /// opencode turns every character other than letters, digits, `_` and `-` into `_`.
 pub fn normalize_server_name(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -388,7 +813,8 @@ pub fn join_command(args: &[String]) -> String {
     args.iter()
         .map(|a| {
             let needs_quotes = a.is_empty()
-                || a.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+                || a.chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
             if needs_quotes {
                 let escaped = a.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("\"{escaped}\"")
@@ -419,7 +845,10 @@ pub fn parse_kv(input: &str) -> BTreeMap<String, String> {
 }
 
 pub fn format_kv(map: &BTreeMap<String, String>) -> String {
-    map.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n")
+    map.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -460,33 +889,64 @@ mod tests {
             Rule::new("subagent", "*", "deny"),
             Rule::new("subagent", "reviewer", "allow"),
         ];
-        assert_eq!(effective_effect(&rules, "subagent", "reviewer").as_deref(), Some("allow"));
-        assert_eq!(effective_effect(&rules, "subagent", "explore").as_deref(), Some("deny"));
-        assert_eq!(effective_effect(&rules, "read", "file").as_deref(), Some("allow"));
-        assert_eq!(effective_effect(&rules, "skill", "x"), Some("allow".to_string()));
+        assert_eq!(
+            effective_effect(&rules, "subagent", "reviewer").as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            effective_effect(&rules, "subagent", "explore").as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            effective_effect(&rules, "read", "file").as_deref(),
+            Some("allow")
+        );
+        assert_eq!(
+            effective_effect(&rules, "skill", "x"),
+            Some("allow".to_string())
+        );
     }
 
     #[test]
     fn set_rule_replaces_and_appends() {
-        let mut rules = vec![Rule::new("skill", "git-release", "deny"), Rule::new("skill", "*", "allow")];
+        let mut rules = vec![
+            Rule::new("skill", "git-release", "deny"),
+            Rule::new("skill", "*", "allow"),
+        ];
         set_rule(&mut rules, "skill", "git-release", Some("allow"));
         assert_eq!(rules.len(), 2);
         assert_eq!(rules.last().unwrap().effect, "allow");
-        assert_eq!(effective_effect(&rules, "skill", "git-release").as_deref(), Some("allow"));
+        assert_eq!(
+            effective_effect(&rules, "skill", "git-release").as_deref(),
+            Some("allow")
+        );
         set_rule(&mut rules, "skill", "git-release", None);
         assert_eq!(rules.len(), 1);
-        assert_eq!(effective_effect(&rules, "skill", "git-release").as_deref(), Some("allow"));
+        assert_eq!(
+            effective_effect(&rules, "skill", "git-release").as_deref(),
+            Some("allow")
+        );
     }
 
     #[test]
     fn mcp_permissions_per_agent() {
         let mut agent = Agent::default();
         assert!(agent_can_use_mcp(&agent, "context7"));
-        set_rule(&mut agent.permissions, &mcp_action("context7"), "*", Some("deny"));
+        set_rule(
+            &mut agent.permissions,
+            &mcp_action("context7"),
+            "*",
+            Some("deny"),
+        );
         assert!(!agent_can_use_mcp(&agent, "context7"));
         assert!(agent_can_use_mcp(&agent, "github"));
         // A server with a dot must match its normalized tool names.
-        set_rule(&mut agent.permissions, &mcp_action("my.server"), "*", Some("deny"));
+        set_rule(
+            &mut agent.permissions,
+            &mcp_action("my.server"),
+            "*",
+            Some("deny"),
+        );
         assert!(!agent_can_use_mcp(&agent, "my.server"));
         assert_eq!(mcp_action("my.server"), "my_server_*");
     }
@@ -518,7 +978,10 @@ mod tests {
         let back = serde_json::to_value(&cfg).unwrap();
         assert_eq!(back["theme"], "dark");
         assert_eq!(back["agents"]["reviewer"]["custom_flag"], true);
-        assert_eq!(back["agents"]["reviewer"]["permissions"][0]["action"], "edit");
+        assert_eq!(
+            back["agents"]["reviewer"]["permissions"][0]["action"],
+            "edit"
+        );
         assert_eq!(back["mcp"]["timeout"]["startup"], 45000);
         assert_eq!(back["mcp"]["servers"]["context7"]["oauth"], false);
         assert_eq!(back["mcp"]["servers"]["demo"]["command"][0], "npx");
@@ -543,13 +1006,22 @@ mod tests {
         assert_eq!(cfg.mcp.extra["timeout"]["startup"], 5000);
         let back = serde_json::to_value(&cfg).unwrap();
         assert!(back["mcp"].get("darkbot").is_none());
-        assert_eq!(back["mcp"]["servers"]["darkbot"]["url"], "http://127.0.0.1:9876/mcp");
+        assert_eq!(
+            back["mcp"]["servers"]["darkbot"]["url"],
+            "http://127.0.0.1:9876/mcp"
+        );
     }
 
     #[test]
     fn splits_command_with_quotes() {
-        assert_eq!(split_command("npx -y @playwright/mcp"), vec!["npx", "-y", "@playwright/mcp"]);
-        assert_eq!(split_command("tool --flag \"a b\" 'c d'"), vec!["tool", "--flag", "a b", "c d"]);
+        assert_eq!(
+            split_command("npx -y @playwright/mcp"),
+            vec!["npx", "-y", "@playwright/mcp"]
+        );
+        assert_eq!(
+            split_command("tool --flag \"a b\" 'c d'"),
+            vec!["tool", "--flag", "a b", "c d"]
+        );
         assert!(split_command("   ").is_empty());
     }
 
@@ -565,7 +1037,10 @@ mod tests {
         ];
         let line = join_command(&args);
         assert_eq!(split_command(&line), args);
-        assert_eq!(join_command(&["npx".into(), "-y".into(), "demo".into()]), "npx -y demo");
+        assert_eq!(
+            join_command(&["npx".into(), "-y".into(), "demo".into()]),
+            "npx -y demo"
+        );
     }
 
     #[test]
@@ -581,8 +1056,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("occ-test-{}", std::process::id()));
         let path = dir.join("opencode.jsonc");
         let mut cfg = Config::new();
-        let mut agent = Agent::default();
-        agent.mode = Some("subagent".into());
+        let agent = Agent {
+            mode: Some("subagent".into()),
+            ..Default::default()
+        };
         cfg.agents.insert("reviewer".into(), agent);
         let en = Lang::from_system();
         cfg.save(&path, en).unwrap();
@@ -590,5 +1067,94 @@ mod tests {
         assert_eq!(loaded.agents["reviewer"].mode.as_deref(), Some("subagent"));
         assert_eq!(loaded.schema.as_deref(), Some(DEFAULT_SCHEMA));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preserves_jsonc_comments_of_unchanged_keys() {
+        let dir = std::env::temp_dir().join(format!("occ-jsonc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.jsonc");
+        let raw = r#"{
+  // schema comment
+  "$schema": "https://opencode.ai/config.json",
+  /* agents block */
+  "agents": {
+    "reviewer": { "mode": "subagent" }
+  },
+  "theme": "dark", // keep me
+  "skills": ["./team"]
+}
+"#;
+        fs::write(&path, raw).unwrap();
+        let en = Lang::all()[0];
+        let mut cfg = Config::load(&path, en).unwrap();
+        cfg.agents.get_mut("reviewer").unwrap().description = Some("New".into());
+        cfg.save(&path, en).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("// schema comment"), "{saved}");
+        assert!(saved.contains("/* agents block */"), "{saved}");
+        assert!(saved.contains("// keep me"), "{saved}");
+        let reloaded = Config::load(&path, en).unwrap();
+        assert_eq!(
+            reloaded.agents["reviewer"].description.as_deref(),
+            Some("New")
+        );
+        assert_eq!(reloaded.extra["theme"], "dark");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_creates_a_backup_before_overwriting() {
+        let dir = std::env::temp_dir().join(format!("occ-backup-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opencode.json");
+        let en = Lang::all()[0];
+        let mut cfg = Config::new();
+        cfg.save(&path, en).unwrap();
+        cfg.default_agent = Some("build".into());
+        cfg.save(&path, en).unwrap();
+        let backups = crate::fsutil::list_backups(&path);
+        assert!(!backups.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_fields() {
+        let en = Lang::all()[0];
+        let mut cfg = Config::new();
+        cfg.agents.insert(
+            "bad".into(),
+            Agent {
+                mode: Some("weird".into()),
+                permissions: vec![Rule::new("shell", "*", "maybe")],
+                ..Default::default()
+            },
+        );
+        cfg.mcp.servers.insert("local".into(), McpServer::default());
+        cfg.mcp.servers.insert(
+            "remote".into(),
+            McpServer {
+                kind: "remote".into(),
+                url: Some("ftp://x".into()),
+                ..Default::default()
+            },
+        );
+        cfg.default_agent = Some("missing".into());
+        let issues = cfg.validate(en);
+        let paths: Vec<&str> = issues.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(paths.contains(&"agents.bad.mode"));
+        assert!(paths.contains(&"agents.bad.permissions[0]"));
+        assert!(paths.contains(&"mcp.servers.local.command"));
+        assert!(paths.contains(&"mcp.servers.remote.url"));
+        assert!(paths.contains(&"default_agent"));
+        assert!(Config::new().validate(en).is_empty());
+    }
+
+    #[test]
+    fn diff_shows_added_and_removed_lines() {
+        let d = diff_lines("a\nb\n", "a\nc\n");
+        assert!(d.contains("- b"));
+        assert!(d.contains("+ c"));
+        assert!(d.contains("  a"));
     }
 }

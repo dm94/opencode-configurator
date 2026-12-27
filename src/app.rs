@@ -1,4 +1,4 @@
-use crate::i18n::{t, Lang};
+use crate::i18n::{Lang, f, t};
 use crate::model::{self, Config, Rule};
 use crate::skills::SkillDoc;
 use eframe::egui;
@@ -50,6 +50,20 @@ enum StatusKind {
     Err,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConflictKind {
+    Config,
+    Skill,
+}
+
+/// External change found while saving: disk version and editor version.
+#[derive(Clone)]
+pub(super) struct Conflict {
+    pub(super) kind: ConflictKind,
+    pub(super) disk: String,
+    pub(super) editor: String,
+}
+
 const BUILTINS: [(&str, &str); 4] = [
     ("build", "primary"),
     ("plan", "primary"),
@@ -87,7 +101,7 @@ pub struct App {
     // Path of the config that was actually loaded or created. `None` when the last load failed.
     loaded_path: Option<PathBuf>,
     config: Config,
-    saved_json: String,
+    saved_config: Config,
     status: String,
     status_kind: StatusKind,
     tab: Tab,
@@ -99,6 +113,16 @@ pub struct App {
     skill_edit: SkillsState,
     // Action held until the user decides what to do with unsaved changes.
     pending_change: Option<PendingChange>,
+    // Diff shown before writing to disk.
+    save_preview: Option<String>,
+    // External change that must be confirmed before writing.
+    conflict: Option<Conflict>,
+    force_config_save: bool,
+    force_skill_save: bool,
+    // Schema check results, refreshed only when the configuration or language changes.
+    validated_config: Config,
+    validated_lang: Lang,
+    validation_issues: Vec<(String, String)>,
 }
 
 fn mode_label(lang: Lang, mode: &str) -> String {
@@ -217,7 +241,11 @@ fn opt_str_combo(
 
 fn opt_text(ui: &mut egui::Ui, value: &mut Option<String>, hint: &str, width: f32) -> bool {
     let mut s = value.clone().unwrap_or_default();
-    let resp = ui.add(egui::TextEdit::singleline(&mut s).hint_text(hint).desired_width(width));
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut s)
+            .hint_text(hint)
+            .desired_width(width),
+    );
     if resp.changed() {
         *value = if s.trim().is_empty() { None } else { Some(s) };
         true
@@ -249,33 +277,42 @@ impl App {
 
         let lang = Lang::from_system();
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (path, config, status, status_kind, loaded_path) = if base_dir.join("opencode.jsonc").exists() {
-            let p = base_dir.join("opencode.jsonc");
-            let (c, s, k) = Self::load_config(&p, lang);
-            let loaded = if k == StatusKind::Ok { Some(p.clone()) } else { None };
-            (p, c, s, k, loaded)
-        } else if base_dir.join("opencode.json").exists() {
-            let p = base_dir.join("opencode.json");
-            let (c, s, k) = Self::load_config(&p, lang);
-            let loaded = if k == StatusKind::Ok { Some(p.clone()) } else { None };
-            (p, c, s, k, loaded)
-        } else {
-            let p = base_dir.join("opencode.jsonc");
-            (
-                p.clone(),
-                Config::new(),
-                t(lang, "status.no_file").to_string(),
-                StatusKind::Info,
-                Some(p),
-            )
-        };
-        let saved_json = Self::snapshot(&config);
+        let (path, config, status, status_kind, loaded_path) =
+            if base_dir.join("opencode.jsonc").exists() {
+                let p = base_dir.join("opencode.jsonc");
+                let (c, s, k) = Self::load_config(&p, lang);
+                let loaded = if k == StatusKind::Ok {
+                    Some(p.clone())
+                } else {
+                    None
+                };
+                (p, c, s, k, loaded)
+            } else if base_dir.join("opencode.json").exists() {
+                let p = base_dir.join("opencode.json");
+                let (c, s, k) = Self::load_config(&p, lang);
+                let loaded = if k == StatusKind::Ok {
+                    Some(p.clone())
+                } else {
+                    None
+                };
+                (p, c, s, k, loaded)
+            } else {
+                let p = base_dir.join("opencode.jsonc");
+                (
+                    p.clone(),
+                    Config::new(),
+                    t(lang, "status.no_file").to_string(),
+                    StatusKind::Info,
+                    Some(p),
+                )
+            };
+        let saved_config = config.clone();
         let mut app = App {
             base_dir,
             path_input: path.to_string_lossy().to_string(),
             loaded_path,
             config,
-            saved_json,
+            saved_config,
             status,
             status_kind,
             tab: Tab::Agents,
@@ -306,10 +343,18 @@ impl App {
                 autoinvoke: true,
                 loaded: None,
                 saved: None,
+                disk_raw: None,
                 new_id: String::new(),
                 new_source: String::new(),
             },
             pending_change: None,
+            save_preview: None,
+            conflict: None,
+            force_config_save: false,
+            force_skill_save: false,
+            validated_config: Config::default(),
+            validated_lang: lang,
+            validation_issues: Vec::new(),
         };
         app.refresh_agents();
         app.refresh_skills();
@@ -369,6 +414,7 @@ impl App {
             Some(1) => {
                 self.pending_change = None;
                 if self.save_all() {
+                    // After a successful write, apply the pending action.
                     match change {
                         PendingChange::Close => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -377,6 +423,7 @@ impl App {
                     }
                 }
                 // If the save fails, the editor stays open with the changes and the action is cancelled.
+                // (conflict dialogs are shown by `conflict_dialog` in the next frame)
             }
             Some(2) => {
                 self.pending_change = None;
@@ -389,6 +436,127 @@ impl App {
                 }
             }
             Some(3) => self.pending_change = None,
+            _ => {}
+        }
+    }
+
+    fn save_preview_dialog(&mut self, ctx: &egui::Context) {
+        let Some(diff) = self.save_preview.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut decision: Option<u8> = None;
+        egui::Modal::new(egui::Id::new("save_preview_dialog")).show(ctx, |ui| {
+            ui.set_max_width(720.0);
+            ui.heading(t(lang, "confirm.save_diff_title"));
+            ui.add_space(6.0);
+            ui.label(t(lang, "confirm.save_diff_body"));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&diff).monospace().small())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button(t(lang, "confirm.save_confirm")).clicked() {
+                    decision = Some(1);
+                }
+                if ui.button(t(lang, "common.cancel")).clicked() {
+                    decision = Some(2);
+                }
+            });
+        });
+        match decision {
+            Some(1) => {
+                self.save_preview = None;
+                self.save_all();
+            }
+            Some(2) => self.save_preview = None,
+            _ => {}
+        }
+    }
+
+    fn conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(conflict) = self.conflict.clone() else {
+            return;
+        };
+        let lang = self.lang;
+        let mut decision: Option<u8> = None;
+        egui::Modal::new(egui::Id::new("conflict_dialog")).show(ctx, |ui| {
+            ui.set_max_width(760.0);
+            ui.heading(t(lang, "conflict.title"));
+            ui.add_space(6.0);
+            ui.label(t(lang, "conflict.body"));
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                cols[0].strong(t(lang, "conflict.disk"));
+                egui::ScrollArea::vertical()
+                    .id_salt("conflict_disk")
+                    .max_height(300.0)
+                    .show(&mut cols[0], |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&conflict.disk).monospace().small(),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                cols[1].strong(t(lang, "conflict.editor"));
+                egui::ScrollArea::vertical()
+                    .id_salt("conflict_editor")
+                    .max_height(300.0)
+                    .show(&mut cols[1], |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&conflict.editor).monospace().small(),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button(t(lang, "conflict.overwrite")).clicked() {
+                    decision = Some(1);
+                }
+                if ui.button(t(lang, "conflict.reload")).clicked() {
+                    decision = Some(2);
+                }
+                if ui.button(t(lang, "common.cancel")).clicked() {
+                    decision = Some(3);
+                }
+            });
+        });
+        match decision {
+            Some(1) => {
+                self.conflict = None;
+                match conflict.kind {
+                    ConflictKind::Config => {
+                        self.config.disk_raw = Some(conflict.disk);
+                        self.force_config_save = true;
+                    }
+                    ConflictKind::Skill => {
+                        self.force_skill_save = true;
+                    }
+                }
+                self.save_all();
+            }
+            Some(2) => {
+                self.conflict = None;
+                match conflict.kind {
+                    ConflictKind::Config => {
+                        if let Some(p) = self.loaded_path.clone() {
+                            self.load_path(p);
+                        }
+                    }
+                    ConflictKind::Skill => self.reload_current_skill(),
+                }
+            }
+            Some(3) => self.conflict = None,
             _ => {}
         }
     }
@@ -414,6 +582,12 @@ impl App {
         let mut scope_action: Option<PathBuf> = None;
         let mut load_now = false;
         let mut save_now = false;
+        let mut restore_backup: Option<PathBuf> = None;
+        let backups: Vec<PathBuf> = self
+            .loaded_path
+            .as_ref()
+            .map(|p| crate::fsutil::list_backups(p))
+            .unwrap_or_default();
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(8.0);
@@ -482,8 +656,32 @@ impl App {
                 };
                 ui.label(egui::RichText::new(&self.status).color(color).small());
             });
+            if !self.validation_issues.is_empty() {
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(f(
+                        lang,
+                        "top.validation",
+                        &[&self.validation_issues.len().to_string()],
+                    ))
+                    .color(WARN_COLOR)
+                    .small(),
+                )
+                .id_salt("validation_issues")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (path, msg) in &self.validation_issues {
+                        ui.label(
+                            egui::RichText::new(format!("{path} — {msg}"))
+                                .color(WARN_COLOR)
+                                .small(),
+                        );
+                    }
+                });
+            }
             egui::CollapsingHeader::new(
-                egui::RichText::new(t(lang, "top.file_advanced")).weak().small(),
+                egui::RichText::new(t(lang, "top.file_advanced"))
+                    .weak()
+                    .small(),
             )
             .id_salt("file_advanced")
             .default_open(false)
@@ -495,6 +693,27 @@ impl App {
                         load_now = true;
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(t(lang, "top.backups")).weak().small());
+                if backups.is_empty() {
+                    ui.label(
+                        egui::RichText::new(t(lang, "top.backup_none"))
+                            .weak()
+                            .small(),
+                    );
+                }
+                for b in &backups {
+                    ui.horizontal(|ui| {
+                        let name = b
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        ui.label(egui::RichText::new(name).monospace().small());
+                        if ui.small_button(t(lang, "top.backup_restore")).clicked() {
+                            restore_backup = Some(b.clone());
+                        }
+                    });
+                }
             });
             ui.add_space(6.0);
         });
@@ -506,7 +725,12 @@ impl App {
             self.request_change(PendingChange::Load(p));
         }
         if save_now {
-            self.save_all();
+            self.request_save();
+        }
+        if let Some(b) = restore_backup {
+            self.conflict = None;
+            self.save_preview = None;
+            self.restore_loaded_backup(&b);
         }
     }
 }
@@ -521,7 +745,12 @@ impl eframe::App for App {
             self.pending_change = Some(PendingChange::Close);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
-            self.save_all();
+            self.request_save();
+        }
+        if self.lang != self.validated_lang || self.config != self.validated_config {
+            self.validated_lang = self.lang;
+            self.validated_config = self.config.clone();
+            self.validation_issues = self.config.validate(self.lang);
         }
         self.top_bar(ctx);
         let lang = self.lang;
@@ -559,6 +788,8 @@ impl eframe::App for App {
             Tab::Subagents => self.subagents_tab(ui),
         });
         self.confirm_dialog(ctx);
+        self.save_preview_dialog(ctx);
+        self.conflict_dialog(ctx);
     }
 }
 
@@ -615,32 +846,41 @@ mod tests {
     #[test]
     fn dirty_state_follows_config_changes() {
         let mut config = Config::new();
-        let saved = App::snapshot(&config);
-        assert!(!App::config_changed(&config, &saved));
+        let saved = config.clone();
+        assert!(config == saved);
 
-        config
-            .agents
-            .insert("reviewer".into(), Agent::default());
-        assert!(App::config_changed(&config, &saved));
+        config.agents.insert("reviewer".into(), Agent::default());
+        assert!(config != saved);
 
         // Saving resets the dirty state.
-        let saved = App::snapshot(&config);
-        assert!(!App::config_changed(&config, &saved));
+        let saved = config.clone();
+        assert!(config == saved);
 
         config
             .mcp
             .servers
             .insert("context7".into(), McpServer::default());
-        assert!(App::config_changed(&config, &saved));
-        let saved = App::snapshot(&config);
-        assert!(!App::config_changed(&config, &saved));
+        assert!(config != saved);
+        let saved = config.clone();
+        assert!(config == saved);
 
         config.agents.get_mut("reviewer").unwrap().description = Some("Reviews code".into());
-        assert!(App::config_changed(&config, &saved));
-        let saved = App::snapshot(&config);
-        assert!(!App::config_changed(&config, &saved));
+        assert!(config != saved);
+        let saved = config.clone();
+        assert!(config == saved);
 
         config.agents.remove("reviewer");
-        assert!(App::config_changed(&config, &saved));
+        assert!(config != saved);
+    }
+
+    #[test]
+    fn undo_restores_clean_state_without_serializing() {
+        let mut config = Config::new();
+        let saved = config.clone();
+        config.agents.insert("tmp".into(), Agent::default());
+        assert!(config != saved);
+        // Undo the edit: the snapshot comparison must say clean again.
+        config.agents.remove("tmp");
+        assert!(config == saved);
     }
 }

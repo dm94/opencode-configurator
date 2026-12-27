@@ -16,23 +16,32 @@ impl App {
             .show_inside(ui, |ui| {
                 ui.add_space(8.0);
                 ui.strong(t(lang, "skills.title"));
-                ui.label(egui::RichText::new(t(lang, "skills.search_hint")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "skills.search_hint"))
+                        .weak()
+                        .small(),
+                );
                 ui.add_space(6.0);
                 let list_h = (ui.available_height() - 190.0).max(120.0);
-                egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                    if self.skill_edit.list.is_empty() {
-                        ui.label(egui::RichText::new(t(lang, "skills.empty")).weak());
-                    }
-                    for sk in &self.skill_edit.list {
-                        let label = format!("{}  —  {}", sk.id, sk.source);
-                        if ui
-                            .selectable_label(self.skill_edit.selected.as_deref() == Some(sk.id.as_str()), label)
-                            .clicked()
-                        {
-                            select_skill = Some(sk.id.clone());
+                egui::ScrollArea::vertical()
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        if self.skill_edit.list.is_empty() {
+                            ui.label(egui::RichText::new(t(lang, "skills.empty")).weak());
                         }
-                    }
-                });
+                        for sk in &self.skill_edit.list {
+                            let label = format!("{}  —  {}", sk.id, sk.source);
+                            if ui
+                                .selectable_label(
+                                    self.skill_edit.selected.as_deref() == Some(sk.id.as_str()),
+                                    label,
+                                )
+                                .clicked()
+                            {
+                                select_skill = Some(sk.id.clone());
+                            }
+                        }
+                    });
                 ui.separator();
                 ui.strong(t(lang, "skills.create"));
                 ui.horizontal(|ui| {
@@ -45,7 +54,11 @@ impl App {
                         create_skill = Some(self.skill_edit.new_id.trim().to_string());
                     }
                 });
-                ui.label(egui::RichText::new(t(lang, "skills.create_path")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "skills.create_path"))
+                        .weak()
+                        .small(),
+                );
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(egui::RichText::new(t(lang, "skills.sources")).weak())
                     .id_salt("skill_sources")
@@ -89,10 +102,10 @@ impl App {
         if refresh {
             self.refresh_skills();
         }
-        if let Some(id) = select_skill {
-            if self.skill_edit.selected.as_deref() != Some(id.as_str()) {
-                self.request_change(PendingChange::SelectSkill(id));
-            }
+        if let Some(id) = select_skill
+            && self.skill_edit.selected.as_deref() != Some(id.as_str())
+        {
+            self.request_change(PendingChange::SelectSkill(id));
         }
         if let Some(id) = create_skill {
             self.request_change(PendingChange::CreateSkill(id));
@@ -118,21 +131,21 @@ impl App {
                 return;
             };
             if self.skill_edit.loaded.as_deref() != Some(info.path.as_path()) {
-                match skills::read_skill(&info.path, lang) {
-                    Ok((doc, autoinvoke)) => {
+                match skills::read_skill_raw(&info.path, lang) {
+                    Ok((doc, autoinvoke, raw)) => {
                         self.skill_edit.doc = doc;
                         self.skill_edit.autoinvoke = autoinvoke;
+                        self.skill_edit.disk_raw = Some(raw);
                     }
                     Err(e) => {
                         self.skill_edit.doc = SkillDoc::default();
+                        self.skill_edit.disk_raw = None;
                         self.set_status(StatusKind::Err, e);
                     }
                 }
                 self.skill_edit.loaded = Some(info.path.clone());
-                self.skill_edit.saved = Some(Self::skill_snapshot(
-                    &self.skill_edit.doc,
-                    self.skill_edit.autoinvoke,
-                ));
+                self.skill_edit.saved =
+                    Some((self.skill_edit.doc.clone(), self.skill_edit.autoinvoke));
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -149,7 +162,10 @@ impl App {
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(t(lang, "skills.field.name"));
-                        ui.add(egui::TextEdit::singleline(&mut self.skill_edit.doc.name).desired_width(420.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.skill_edit.doc.name)
+                                .desired_width(420.0),
+                        );
                         ui.end_row();
                         ui.label(t(lang, "skills.field.description"));
                         ui.add(
@@ -159,7 +175,10 @@ impl App {
                         );
                         ui.end_row();
                     });
-                ui.checkbox(&mut self.skill_edit.autoinvoke, t(lang, "skills.autoinvoke"));
+                ui.checkbox(
+                    &mut self.skill_edit.autoinvoke,
+                    t(lang, "skills.autoinvoke"),
+                );
                 ui.add_space(8.0);
                 ui.label(t(lang, "skills.body"));
                 ui.add(
@@ -178,7 +197,11 @@ impl App {
                     self.save_current_skill();
                 }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(t(lang, "skills.perm_hint")).weak().small());
+                ui.label(
+                    egui::RichText::new(t(lang, "skills.perm_hint"))
+                        .weak()
+                        .small(),
+                );
             });
         });
     }

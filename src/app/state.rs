@@ -35,8 +35,10 @@ pub(super) struct SkillsState {
     pub(super) doc: SkillDoc,
     pub(super) autoinvoke: bool,
     pub(super) loaded: Option<PathBuf>,
-    /// Snapshot of the buffers when the skill was loaded or saved.
-    pub(super) saved: Option<String>,
+    /// Editor values when the skill was loaded or saved.
+    pub(super) saved: Option<(SkillDoc, bool)>,
+    /// Exact file text when the skill was loaded or saved, to detect external changes.
+    pub(super) disk_raw: Option<String>,
     pub(super) new_id: String,
     pub(super) new_source: String,
 }

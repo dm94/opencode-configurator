@@ -43,16 +43,19 @@ impl Lang {
     fn from_code_prefix(prefix: &str) -> Option<Lang> {
         let p = prefix.trim().to_lowercase();
         let short = p.split(['_', '-', '.']).next().unwrap_or("").to_string();
-        LOCALES.iter().position(|(code, _, _)| *code == short).map(Lang)
+        LOCALES
+            .iter()
+            .position(|(code, _, _)| *code == short)
+            .map(Lang)
     }
 
     /// Language from the system: environment variables first, then the Windows UI language.
     pub fn from_system() -> Lang {
         for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-            if let Ok(v) = std::env::var(var) {
-                if let Some(lang) = Lang::from_code_prefix(&v) {
-                    return lang;
-                }
+            if let Ok(v) = std::env::var(var)
+                && let Some(lang) = Lang::from_code_prefix(&v)
+            {
+                return lang;
             }
         }
         #[cfg(windows)]
@@ -74,7 +77,7 @@ impl Lang {
 }
 
 /// Translate a key. Missing keys fall back to the first locale, then to the key itself.
-pub fn t<'a>(lang: Lang, key: &'a str) -> &'a str {
+pub fn t(lang: Lang, key: &str) -> &str {
     let tables = tables();
     if let Some(v) = tables.get(lang.0).and_then(|m| m.get(key)) {
         return v.as_str();
@@ -103,15 +106,15 @@ mod tests {
         let chars: Vec<char> = s.chars().collect();
         let mut i = 0;
         while i < chars.len() {
-            if chars[i] == '{' {
-                if let Some(end) = chars[i..].iter().position(|c| *c == '}') {
-                    let inner: String = chars[i + 1..i + end].iter().collect();
-                    if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
-                        out.push(inner);
-                    }
-                    i += end + 1;
-                    continue;
+            if chars[i] == '{'
+                && let Some(end) = chars[i..].iter().position(|c| *c == '}')
+            {
+                let inner: String = chars[i + 1..i + end].iter().collect();
+                if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
+                    out.push(inner);
                 }
+                i += end + 1;
+                continue;
             }
             i += 1;
         }
@@ -141,7 +144,10 @@ mod tests {
     fn all_locales_have_the_same_keys_and_placeholders() {
         let tables = tables();
         assert!(tables.len() >= 2, "need at least English and Spanish");
-        assert!(!tables[0].is_empty(), "first locale (en.json) is empty or invalid");
+        assert!(
+            !tables[0].is_empty(),
+            "first locale (en.json) is empty or invalid"
+        );
         for (i, table) in tables.iter().enumerate().skip(1) {
             let name = LOCALES[i].0;
             for (key, value) in &tables[0] {

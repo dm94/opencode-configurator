@@ -1,4 +1,4 @@
-use crate::i18n::{f, Lang};
+use crate::i18n::{Lang, f};
 use crate::model::{Agent, Rule};
 use serde_json::Value;
 use serde_yaml_ng::Value as Yaml;
@@ -108,7 +108,8 @@ fn yaml_str(s: &str) -> String {
     let safe = !s.is_empty()
         && !s.starts_with(' ')
         && !s.ends_with(' ')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/'));
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '/'));
     if safe {
         s.to_string()
     } else {
@@ -285,7 +286,11 @@ fn parse_yaml_frontmatter(fm: &str, blocks: &[RawBlock]) -> (Agent, Vec<String>)
         match key {
             "description" => {
                 agent.description = yaml_string(v, "description", &mut warnings);
-                if agent.description.as_deref().is_some_and(|s| s.contains('\n')) {
+                if agent
+                    .description
+                    .as_deref()
+                    .is_some_and(|s| s.contains('\n'))
+                {
                     add_warning(&mut warnings, "description");
                 }
             }
@@ -364,11 +369,7 @@ fn top_level_key(line: &str) -> Option<String> {
     }
     let (k, _) = line.split_once(':')?;
     let k = k.trim();
-    if k.is_empty() {
-        None
-    } else {
-        Some(unquote(k))
-    }
+    if k.is_empty() { None } else { Some(unquote(k)) }
 }
 
 fn split_blocks(fm: &[&str]) -> Vec<RawBlock> {
@@ -417,20 +418,20 @@ fn parse_md(content: &str) -> ParsedMd {
     let mut warnings: Vec<String> = Vec::new();
     let mut body_start = 0;
 
-    if lines.first().map(|l| l.trim()) == Some("---") {
-        if let Some(pos) = lines.iter().skip(1).position(|l| l.trim() == "---") {
-            let end = pos + 1;
-            let fm = &lines[1..end];
-            body_start = end + 1;
-            blocks = split_blocks(fm);
-            let (parsed_agent, parsed_warnings) = parse_yaml_frontmatter(&fm.join("\n"), &blocks);
-            agent = parsed_agent;
-            warnings = parsed_warnings;
-            for b in &blocks {
-                if !b.key.is_empty() && !is_known_key(&b.key) {
-                    for l in b.text.split('\n') {
-                        extra_lines.push(l.to_string());
-                    }
+    if lines.first().map(|l| l.trim()) == Some("---")
+        && let Some(pos) = lines.iter().skip(1).position(|l| l.trim() == "---")
+    {
+        let end = pos + 1;
+        let fm = &lines[1..end];
+        body_start = end + 1;
+        blocks = split_blocks(fm);
+        let (parsed_agent, parsed_warnings) = parse_yaml_frontmatter(&fm.join("\n"), &blocks);
+        agent = parsed_agent;
+        warnings = parsed_warnings;
+        for b in &blocks {
+            if !b.key.is_empty() && !is_known_key(&b.key) {
+                for l in b.text.split('\n') {
+                    extra_lines.push(l.to_string());
                 }
             }
         }
@@ -458,7 +459,11 @@ fn parse_md(content: &str) -> ParsedMd {
 #[cfg(test)]
 pub fn parse_agent_md(content: &str) -> (Agent, Vec<String>, String) {
     let parsed = parse_md(content);
-    let body = parsed.body_raw.trim_start_matches('\n').trim_end().to_string();
+    let body = parsed
+        .body_raw
+        .trim_start_matches('\n')
+        .trim_end()
+        .to_string();
     (parsed.agent, parsed.extra_lines, body)
 }
 
@@ -481,7 +486,13 @@ fn emit_str_field(
     }
 }
 
-fn emit_new_str(fm: &mut Vec<String>, seen: &[String], key: &str, cur: &Option<String>, base: &Option<String>) {
+fn emit_new_str(
+    fm: &mut Vec<String>,
+    seen: &[String],
+    key: &str,
+    cur: &Option<String>,
+    base: &Option<String>,
+) {
     if seen.iter().any(|s| s == key) || cur == base {
         return;
     }
@@ -514,7 +525,14 @@ pub fn render_agent_md(file: &AgentFile) -> String {
     for block in &file.blocks {
         let key = block.key.as_str();
         match key {
-            "description" => emit_str_field(&mut fm, key, &a.description, &b.description, &block.text, &mut seen),
+            "description" => emit_str_field(
+                &mut fm,
+                key,
+                &a.description,
+                &b.description,
+                &block.text,
+                &mut seen,
+            ),
             "mode" => emit_str_field(&mut fm, key, &a.mode, &b.mode, &block.text, &mut seen),
             "model" => {
                 if seen.iter().any(|s| s == "model") {
@@ -577,32 +595,42 @@ pub fn render_agent_md(file: &AgentFile) -> String {
         }
     }
 
-    emit_new_str(&mut fm, &seen, "description", &a.description, &b.description);
+    emit_new_str(
+        &mut fm,
+        &seen,
+        "description",
+        &a.description,
+        &b.description,
+    );
     emit_new_str(&mut fm, &seen, "mode", &a.mode, &b.mode);
-    if !seen.iter().any(|s| s == "model") && a.model != b.model {
-        if let Some(v) = &a.model {
-            let text = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            fm.push(format!("model: {}", yaml_str(&text)));
-        }
+    if !seen.iter().any(|s| s == "model")
+        && a.model != b.model
+        && let Some(v) = &a.model
+    {
+        let text = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        fm.push(format!("model: {}", yaml_str(&text)));
     }
     emit_new_str(&mut fm, &seen, "color", &a.color, &b.color);
-    if !seen.iter().any(|s| s == "steps") && a.steps != b.steps {
-        if let Some(v) = a.steps {
-            fm.push(format!("steps: {v}"));
-        }
+    if !seen.iter().any(|s| s == "steps")
+        && a.steps != b.steps
+        && let Some(v) = a.steps
+    {
+        fm.push(format!("steps: {v}"));
     }
-    if !seen.iter().any(|s| s == "hidden") && a.hidden != b.hidden {
-        if let Some(v) = a.hidden {
-            fm.push(format!("hidden: {v}"));
-        }
+    if !seen.iter().any(|s| s == "hidden")
+        && a.hidden != b.hidden
+        && let Some(v) = a.hidden
+    {
+        fm.push(format!("hidden: {v}"));
     }
-    if !seen.iter().any(|s| s == "disabled") && a.disabled != b.disabled {
-        if let Some(v) = a.disabled {
-            fm.push(format!("disabled: {v}"));
-        }
+    if !seen.iter().any(|s| s == "disabled")
+        && a.disabled != b.disabled
+        && let Some(v) = a.disabled
+    {
+        fm.push(format!("disabled: {v}"));
     }
     let has_perm_block = file
         .blocks
@@ -621,7 +649,12 @@ pub fn render_agent_md(file: &AgentFile) -> String {
     if a.system == b.system {
         out.push_str(&file.body_raw);
     } else {
-        let body = a.system.as_deref().unwrap_or("").trim_start_matches('\n').trim_end();
+        let body = a
+            .system
+            .as_deref()
+            .unwrap_or("")
+            .trim_start_matches('\n')
+            .trim_end();
         if !body.is_empty() {
             out.push('\n');
             out.push_str(body);
@@ -660,22 +693,33 @@ pub fn read_agent_file(path: &Path, path_id: &str, source: &str) -> Option<Agent
 /// Fails when the file on disk changed since it was loaded, so external edits are not overwritten.
 pub fn write_agent_file(file: &AgentFile, lang: Lang) -> Result<bool, String> {
     let path = &file.path;
-    let current = fs::read_to_string(path)
-        .map_err(|e| f(lang, "err.read", &[&path.display().to_string(), &e.to_string()]))?;
+    let current = fs::read_to_string(path).map_err(|e| {
+        f(
+            lang,
+            "err.read",
+            &[&path.display().to_string(), &e.to_string()],
+        )
+    })?;
     let text = render_agent_md(file);
     if current == text || current.replace("\r\n", "\n") == text {
         return Ok(false);
     }
     if current != file.raw {
-        return Err(f(lang, "agents.err_changed", &[&path.display().to_string()]));
+        return Err(f(
+            lang,
+            "agents.err_changed",
+            &[&path.display().to_string()],
+        ));
     }
-    fs::write(path, text)
-        .map_err(|e| f(lang, "err.write", &[&path.display().to_string(), &e.to_string()]))?;
+    crate::fsutil::backup_file(path, lang)?;
+    crate::fsutil::atomic_write(path, &text, lang)?;
     Ok(true)
 }
 
 fn scan_agent_dir(root: &Path, dir: &Path, source: &str, out: &mut BTreeMap<String, AgentFile>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -687,7 +731,9 @@ fn scan_agent_dir(root: &Path, dir: &Path, source: &str, out: &mut BTreeMap<Stri
         if path.is_dir() {
             scan_agent_dir(root, &path, source, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            let Ok(rel) = path.strip_prefix(root) else { continue };
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
             let rel = rel.with_extension("");
             let path_id = rel
                 .components()
@@ -771,7 +817,10 @@ mod tests {
         assert_eq!(a.steps, Some(12));
         assert_eq!(a.hidden, Some(true));
         assert_eq!(a.permissions.len(), 2);
-        assert_eq!(a.permissions[1], Rule::new("shell", "git status *", "allow"));
+        assert_eq!(
+            a.permissions[1],
+            Rule::new("shell", "git status *", "allow")
+        );
 
         let text = render_agent_md(&file);
         let back = agent_file_from(&text);
@@ -801,9 +850,20 @@ mod tests {
 
         file.agent.model = Some(Value::String("new/model".into()));
         let text = render_agent_md(&file);
-        assert!(text.contains("description: |\n  Reviews code\n  with details\n"), "{text}");
-        assert!(text.contains("tools:\n  bash: false\n  nested:\n    - one\n    - two\n"), "{text}");
-        assert!(text.contains("permission:\n  bash:\n    \"*\": \"deny\"\n  edit:\n    \"src/**\": \"allow\"\n"), "{text}");
+        assert!(
+            text.contains("description: |\n  Reviews code\n  with details\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tools:\n  bash: false\n  nested:\n    - one\n    - two\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "permission:\n  bash:\n    \"*\": \"deny\"\n  edit:\n    \"src/**\": \"allow\"\n"
+            ),
+            "{text}"
+        );
         assert!(text.contains("model: new/model\n"), "{text}");
         assert!(text.contains("steps: 5\n"), "{text}");
         assert!(text.ends_with("---\n\nBody line\n"), "{text}");
@@ -821,7 +881,10 @@ mod tests {
         let raw = "---\ndescription: x\npermissions:\n  - action: shell\n    resource: \"*\"\n    effect: deny\n    custom: 1\n---\nBody\n";
         let mut file = agent_file_from(raw);
         assert!(file.warnings().iter().any(|w| w == "permissions"));
-        assert_eq!(file.agent.permissions, vec![Rule::new("shell", "*", "deny")]);
+        assert_eq!(
+            file.agent.permissions,
+            vec![Rule::new("shell", "*", "deny")]
+        );
 
         file.agent.description = Some("y".into());
         let text = render_agent_md(&file);
@@ -850,7 +913,12 @@ mod tests {
         for f in &found {
             println!(
                 "id={} path_id={} src={} mode={:?} rules={} desc={:?}",
-                f.id, f.path_id, f.source, f.agent.mode, f.agent.permissions.len(), f.agent.description
+                f.id,
+                f.path_id,
+                f.source,
+                f.agent.mode,
+                f.agent.permissions.len(),
+                f.agent.description
             );
         }
         assert!(!found.is_empty());
@@ -908,8 +976,14 @@ mod tests {
         let rev = found.iter().find(|f| f.id == "CodeReviewer").unwrap();
         assert_eq!(rev.path_id, "subagents/code/reviewer");
         assert_eq!(rev.source, "global");
-        assert_eq!(rev.extra_lines, vec!["name: CodeReviewer", "temperature: 0.1"]);
-        assert_eq!(rev.agent.permissions, vec![Rule::new("subagent", "contextscout", "allow")]);
+        assert_eq!(
+            rev.extra_lines,
+            vec!["name: CodeReviewer", "temperature: 0.1"]
+        );
+        assert_eq!(
+            rev.agent.permissions,
+            vec![Rule::new("subagent", "contextscout", "allow")]
+        );
         let helper = found.iter().find(|f| f.id == "helper").unwrap();
         assert_eq!(helper.source, "proyecto");
         let _ = fs::remove_dir_all(&root);

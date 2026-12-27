@@ -2,6 +2,7 @@
 
 mod agents;
 mod app;
+mod fsutil;
 mod i18n;
 mod model;
 mod skills;
