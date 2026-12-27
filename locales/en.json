@@ -16,6 +16,7 @@
   "status.loaded": "Config loaded: {0}",
   "status.need_path": "Enter a file path.",
   "status.saved": "Saved to {0}",
+  "status.save_blocked": "Not saved: the configuration could not be loaded. Load a valid file first.",
   "common.add": "Add",
   "opt.inherit": "Inherit",
   "opt.allow": "Allow",

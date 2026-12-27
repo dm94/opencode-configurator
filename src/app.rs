@@ -67,7 +67,10 @@ const ERR_COLOR: egui::Color32 = egui::Color32::from_rgb(240, 120, 110);
 
 pub struct App {
     base_dir: PathBuf,
+    // Path typed in the advanced form field.
     path_input: String,
+    // Path of the config that was actually loaded or created. `None` when the last load failed.
+    loaded_path: Option<PathBuf>,
     config: Config,
     saved_json: String,
     status: String,
@@ -249,27 +252,31 @@ impl App {
 
         let lang = Lang::from_system();
         let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let (path, config, status, status_kind) = if base_dir.join("opencode.jsonc").exists() {
+        let (path, config, status, status_kind, loaded_path) = if base_dir.join("opencode.jsonc").exists() {
             let p = base_dir.join("opencode.jsonc");
             let (c, s, k) = Self::load_config(&p, lang);
-            (p, c, s, k)
+            let loaded = if k == StatusKind::Ok { Some(p.clone()) } else { None };
+            (p, c, s, k, loaded)
         } else if base_dir.join("opencode.json").exists() {
             let p = base_dir.join("opencode.json");
             let (c, s, k) = Self::load_config(&p, lang);
-            (p, c, s, k)
+            let loaded = if k == StatusKind::Ok { Some(p.clone()) } else { None };
+            (p, c, s, k, loaded)
         } else {
             let p = base_dir.join("opencode.jsonc");
             (
-                p,
+                p.clone(),
                 Config::new(),
                 t(lang, "status.no_file").to_string(),
                 StatusKind::Info,
+                Some(p),
             )
         };
         let saved_json = Self::snapshot(&config);
         let mut app = App {
             base_dir,
             path_input: path.to_string_lossy().to_string(),
+            loaded_path,
             config,
             saved_json,
             status,
@@ -332,29 +339,36 @@ impl App {
     }
 
     fn load_path(&mut self, path: PathBuf) {
-        let (config, status, kind) = Self::load_config(&path, self.lang);
-        self.saved_json = Self::snapshot(&config);
-        self.config = config;
-        self.path_input = path.to_string_lossy().to_string();
-        self.status = status;
-        self.status_kind = kind;
-        self.pending_delete = None;
-        self.selected_agent = None;
-        self.selected_mcp = None;
-        self.mcp_loaded = None;
-        self.selected_skill = None;
-        self.skill_loaded = None;
-        self.refresh_agents();
-        self.refresh_skills();
+        match Config::load(&path, self.lang) {
+            Ok(config) => {
+                self.saved_json = Self::snapshot(&config);
+                self.config = config;
+                self.loaded_path = Some(path.clone());
+                self.path_input = path.to_string_lossy().to_string();
+                self.status = f(self.lang, "status.loaded", &[&path.display().to_string()]);
+                self.status_kind = StatusKind::Ok;
+                self.pending_delete = None;
+                self.selected_agent = None;
+                self.selected_mcp = None;
+                self.mcp_loaded = None;
+                self.selected_skill = None;
+                self.skill_loaded = None;
+                self.refresh_agents();
+                self.refresh_skills();
+            }
+            Err(e) => {
+                // Keep the previous config and loaded path. The failed file is never written to.
+                self.set_status(StatusKind::Err, e);
+            }
+        }
     }
 
     fn save_current(&mut self) {
         let lang = self.lang;
-        let p = PathBuf::from(self.path_input.trim());
-        if p.as_os_str().is_empty() {
-            self.set_status(StatusKind::Err, t(lang, "status.need_path"));
+        let Some(p) = self.loaded_path.clone() else {
+            self.set_status(StatusKind::Err, t(lang, "status.save_blocked"));
             return;
-        }
+        };
         match self.config.save(&p, lang) {
             Ok(()) => {
                 self.saved_json = Self::snapshot(&self.config);
@@ -531,7 +545,11 @@ impl App {
         } else {
             global_dir.join("opencode.json")
         };
-        let current_text = self.path_input.trim().to_string();
+        let current_text = self
+            .loaded_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         let is_project = current_text == project_path.to_string_lossy();
         let is_global = current_text == global_path.to_string_lossy();
         let mut scope_action: Option<PathBuf> = None;

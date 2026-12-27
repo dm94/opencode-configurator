@@ -16,6 +16,7 @@
   "status.loaded": "Configuration chargée : {0}",
   "status.need_path": "Saisissez un chemin de fichier.",
   "status.saved": "Enregistré dans {0}",
+  "status.save_blocked": "Non enregistré : la configuration n'a pas pu être chargée. Chargez d'abord un fichier valide.",
   "common.add": "Ajouter",
   "opt.inherit": "Hériter",
   "opt.allow": "Autoriser",

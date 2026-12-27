@@ -16,6 +16,7 @@
   "status.loaded": "Config cargada: {0}",
   "status.need_path": "Escribe una ruta de archivo.",
   "status.saved": "Guardado en {0}",
+  "status.save_blocked": "No se guardó: la configuración no se pudo cargar. Carga antes un archivo válido.",
   "common.add": "Añadir",
   "opt.inherit": "Heredar",
   "opt.allow": "Permitir",
