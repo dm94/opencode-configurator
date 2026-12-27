@@ -11,6 +11,7 @@ pub struct Lang(usize);
 const LOCALES: &[(&str, &str, &str)] = &[
     ("en", "English", include_str!("../locales/en.json")),
     ("es", "Español", include_str!("../locales/es.json")),
+    ("fr", "Français", include_str!("../locales/fr.json")),
 ];
 
 static STRINGS: OnceLock<Vec<BTreeMap<String, String>>> = OnceLock::new();
@@ -56,11 +57,12 @@ impl Lang {
         }
         #[cfg(windows)]
         {
-            // LANGID: low 10 bits are the primary language ID (0x0a = Spanish, 0x09 = English).
+            // LANGID: low 10 bits are the primary language ID.
             let primary = (unsafe { GetUserDefaultUILanguage() } & 0x3ff) as u32;
             let code = match primary {
                 0x0a => "es",
                 0x09 => "en",
+                0x0c => "fr",
                 _ => "",
             };
             if let Some(lang) = Lang::from_code_prefix(code) {
@@ -121,7 +123,8 @@ mod tests {
     fn matches_system_locale_prefix() {
         assert_eq!(Lang::from_code_prefix("es_ES.UTF-8"), Some(Lang(1)));
         assert_eq!(Lang::from_code_prefix("en_US"), Some(Lang(0)));
-        assert_eq!(Lang::from_code_prefix("fr_FR"), None);
+        assert_eq!(Lang::from_code_prefix("fr_FR"), Some(Lang(2)));
+        assert_eq!(Lang::from_code_prefix("de_DE"), None);
     }
 
     #[test]
