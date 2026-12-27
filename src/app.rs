@@ -1,9 +1,23 @@
+use crate::agents::{self, AgentFile};
 use crate::model::{self, Agent, Config, McpServer, Rule};
 use crate::skills::{self, SkillDoc, SkillInfo};
 use eframe::egui;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, PartialEq, Eq)]
+enum AgentKey {
+    Config(String),
+    File(PathBuf),
+}
+
+struct AgentEntry {
+    key: AgentKey,
+    label: String,
+    id: String,
+    agent: Agent,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -27,7 +41,8 @@ pub struct App {
     status: String,
     tab: Tab,
     // Agents
-    selected_agent: Option<String>,
+    agent_files: Vec<AgentFile>,
+    selected_agent: Option<AgentKey>,
     new_agent: String,
     new_rule_action: String,
     new_rule_resource: String,
@@ -145,6 +160,7 @@ impl App {
             config,
             status,
             tab: Tab::Agents,
+            agent_files: Vec::new(),
             selected_agent: None,
             new_agent: String::new(),
             new_rule_action: String::new(),
@@ -165,6 +181,7 @@ impl App {
             new_skill_id: String::new(),
             new_source: String::new(),
         };
+        app.refresh_agents();
         app.refresh_skills();
         app
     }
@@ -186,7 +203,79 @@ impl App {
         self.mcp_loaded = None;
         self.selected_skill = None;
         self.skill_loaded = None;
+        self.refresh_agents();
         self.refresh_skills();
+    }
+
+    fn refresh_agents(&mut self) {
+        self.agent_files = agents::discover_agent_files(&self.base_dir, &model::global_config_dir());
+        if let Some(AgentKey::File(p)) = &self.selected_agent {
+            if !self.agent_files.iter().any(|f| &f.path == p) {
+                self.selected_agent = None;
+            }
+        }
+        if let Some(AgentKey::Config(id)) = &self.selected_agent {
+            if !self.config.agents.contains_key(id) {
+                self.selected_agent = None;
+            }
+        }
+    }
+
+    fn agent_entries(&self) -> Vec<AgentEntry> {
+        let mut out = Vec::new();
+        for (id, a) in &self.config.agents {
+            out.push(AgentEntry {
+                key: AgentKey::Config(id.clone()),
+                label: id.clone(),
+                id: id.clone(),
+                agent: a.clone(),
+            });
+        }
+        for f in &self.agent_files {
+            let label = if self.config.agents.contains_key(&f.id) {
+                format!("{} (md)", f.id)
+            } else {
+                f.id.clone()
+            };
+            out.push(AgentEntry {
+                key: AgentKey::File(f.path.clone()),
+                label,
+                id: f.id.clone(),
+                agent: f.agent.clone(),
+            });
+        }
+        out
+    }
+
+    fn find_agent(&self, key: &AgentKey) -> Option<Agent> {
+        match key {
+            AgentKey::Config(id) => self.config.agents.get(id).cloned(),
+            AgentKey::File(p) => self
+                .agent_files
+                .iter()
+                .find(|f| &f.path == p)
+                .map(|f| f.agent.clone()),
+        }
+    }
+
+    fn commit_agent(&mut self, key: &AgentKey, agent: Agent) {
+        match key {
+            AgentKey::Config(id) => {
+                if self.config.agents.contains_key(id) {
+                    self.config.agents.insert(id.clone(), agent);
+                }
+            }
+            AgentKey::File(path) => {
+                if let Some(f) = self.agent_files.iter_mut().find(|f| &f.path == path) {
+                    f.agent = agent;
+                    match agents::write_agent_file(f) {
+                        Ok(true) => self.status = format!("Guardado en {}", f.path.display()),
+                        Ok(false) => {}
+                        Err(e) => self.status = e,
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_skills(&mut self) {
@@ -276,23 +365,32 @@ impl App {
                 ui.label(egui::RichText::new("Selecciona uno para editarlo.").weak().small());
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                    let names: Vec<String> = self.config.agents.keys().cloned().collect();
-                    if names.is_empty() {
+                    let entries = self.agent_entries();
+                    if entries.is_empty() {
                         ui.label(egui::RichText::new("Aún no hay agentes.").weak());
                     }
-                    for name in names {
-                        let mode = self
-                            .config
-                            .agents
-                            .get(&name)
-                            .and_then(|a| a.mode.clone())
-                            .unwrap_or_else(|| "primary".into());
-                        let label = format!("{name}  ({mode})");
+                    let mut header_cfg = false;
+                    let mut header_file = false;
+                    for e in entries {
+                        let mode = e.agent.mode.clone().unwrap_or_else(|| "primary".into());
+                        let is_cfg = matches!(e.key, AgentKey::Config(_));
+                        if is_cfg && !header_cfg {
+                            header_cfg = true;
+                            ui.label(egui::RichText::new("En el JSON de configuración").weak().small());
+                        }
+                        if !is_cfg && !header_file {
+                            header_file = true;
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("Archivos Markdown (agent/ y agents/)").weak().small(),
+                            );
+                        }
+                        let label = format!("{}  ({mode})", e.label);
                         if ui
-                            .selectable_label(self.selected_agent.as_deref() == Some(name.as_str()), label)
+                            .selectable_label(self.selected_agent.as_ref() == Some(&e.key), label)
                             .clicked()
                         {
-                            self.selected_agent = Some(name);
+                            self.selected_agent = Some(e.key);
                         }
                     }
                 });
@@ -314,7 +412,7 @@ impl App {
                             self.status = format!("El agente '{id}' ya existe.");
                         } else {
                             self.config.agents.insert(id.clone(), Agent::default());
-                            self.selected_agent = Some(id.clone());
+                            self.selected_agent = Some(AgentKey::Config(id.clone()));
                             self.new_agent.clear();
                             self.status = format!("Agente '{id}' añadido.");
                         }
@@ -330,7 +428,7 @@ impl App {
                                 ..Default::default()
                             };
                             self.config.agents.insert(id.to_string(), a);
-                            self.selected_agent = Some(id.to_string());
+                            self.selected_agent = Some(AgentKey::Config(id.to_string()));
                             self.status = format!("Agente integrado '{id}' añadido para sobrescribir.");
                         }
                     }
@@ -338,15 +436,40 @@ impl App {
             });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            let Some(name) = self.selected_agent.clone() else {
+            let Some(key) = self.selected_agent.clone() else {
                 ui.centered_and_justified(|ui| {
                     ui.label("Selecciona un agente o añade uno nuevo.");
                 });
                 return;
             };
-            let Some(mut a) = self.config.agents.get(&name).cloned() else {
+            let Some(mut a) = self.find_agent(&key) else {
                 self.selected_agent = None;
                 return;
+            };
+            let is_file = matches!(key, AgentKey::File(_));
+            let name = match &key {
+                AgentKey::Config(id) => id.clone(),
+                AgentKey::File(p) => self
+                    .agent_files
+                    .iter()
+                    .find(|f| &f.path == p)
+                    .map(|f| f.id.clone())
+                    .unwrap_or_default(),
+            };
+            let info_line = match &key {
+                AgentKey::Config(id) => format!(
+                    "Se guarda en agents.{id} de opencode.json. Los cambios se escriben al elegir Guardar."
+                ),
+                AgentKey::File(p) => {
+                    let f = self.agent_files.iter().find(|f| &f.path == p);
+                    let (source, path_id) = f
+                        .map(|f| (f.source.clone(), f.path_id.clone()))
+                        .unwrap_or_default();
+                    format!(
+                        "Archivo Markdown ({source}): {}  ·  ID de archivo: {path_id}. Los cambios se guardan en el archivo al instante. El prompt de sistema se guarda como cuerpo del archivo.",
+                        p.display()
+                    )
+                }
             };
             let servers: Vec<String> = self.config.mcp.servers.keys().cloned().collect();
             let skill_list: Vec<SkillInfo> = self.skills.clone();
@@ -361,13 +484,7 @@ impl App {
                         }
                     });
                 });
-                ui.label(
-                    egui::RichText::new(
-                        "Se guarda en agents.<id> de opencode.jsonc. Los agentes en .opencode/agents/*.md no se muestran aquí.",
-                    )
-                    .weak()
-                    .small(),
-                );
+                ui.label(egui::RichText::new(info_line).weak().small());
                 ui.separator();
 
                 egui::Grid::new("agent_basic")
@@ -451,7 +568,11 @@ impl App {
                     });
 
                 ui.add_space(8.0);
-                ui.label("Prompt de sistema");
+                ui.label(if is_file {
+                    "Prompt de sistema (cuerpo del archivo Markdown)"
+                } else {
+                    "Prompt de sistema"
+                });
                 opt_multiline(ui, &mut a.system, 7, "Instrucciones propias del agente...");
 
                 ui.add_space(10.0);
@@ -579,11 +700,20 @@ impl App {
             });
 
             if delete_agent {
-                self.config.agents.remove(&name);
+                match &key {
+                    AgentKey::Config(id) => {
+                        self.config.agents.remove(id);
+                        self.status = format!("Agente '{id}' eliminado del JSON. Guarda para aplicar.");
+                    }
+                    AgentKey::File(p) => match fs::remove_file(p) {
+                        Ok(()) => self.status = format!("Archivo eliminado: {}", p.display()),
+                        Err(e) => self.status = format!("No se pudo eliminar {}: {e}", p.display()),
+                    },
+                }
                 self.selected_agent = None;
-                self.status = format!("Agente '{name}' eliminado.");
-            } else if self.config.agents.contains_key(&name) {
-                self.config.agents.insert(name, a);
+                self.refresh_agents();
+            } else {
+                self.commit_agent(&key, a);
             }
         });
     }
@@ -985,34 +1115,28 @@ impl App {
     }
 
     fn subagents_tab(&mut self, ui: &mut egui::Ui) {
-        let parents: Vec<String> = self.config.agents.keys().cloned().collect();
-        let targets: Vec<String> = parents
-            .iter()
-            .filter(|n| {
-                self.config
-                    .agents
-                    .get(*n)
-                    .and_then(|a| a.mode.as_deref())
-                    .map(|m| m == "subagent" || m == "all")
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
+        let entries = self.agent_entries();
+        let mut targets: Vec<String> = Vec::new();
+        for e in &entries {
+            if matches!(e.agent.mode.as_deref(), Some("subagent" | "all")) && !targets.contains(&e.id) {
+                targets.push(e.id.clone());
+            }
+        }
 
         egui::ScrollArea::both().show(ui, |ui| {
             ui.add_space(6.0);
             ui.strong("Subagentes que puede lanzar cada agente");
             ui.label(
                 egui::RichText::new(
-                    "Cada celda añade una regla 'subagent' con el ID del subagente. 'Base' aplica a todos (recurso *). La última regla que coincide gana. Con permisos propios, el hijo usa sus reglas, no las del padre.",
+                    "Incluye agentes del JSON y archivos Markdown. Cada celda añade una regla 'subagent' con el ID del subagente. 'Base' aplica a todos (recurso *). La última regla que coincide gana. Con permisos propios, el hijo usa sus reglas, no las del padre. Los cambios en archivos Markdown se guardan al instante.",
                 )
                 .weak()
                 .small(),
             );
             ui.add_space(8.0);
 
-            if parents.is_empty() {
-                ui.label("Crea agentes en la pestaña Agentes primero.");
+            if entries.is_empty() {
+                ui.label("No hay agentes. Crea uno en la pestaña Agentes o revisa tu configuración.");
                 return;
             }
             if targets.is_empty() {
@@ -1025,6 +1149,7 @@ impl App {
                 return;
             }
 
+            let mut commits: Vec<(AgentKey, Agent)> = Vec::new();
             egui::Grid::new("subagent_matrix")
                 .striped(true)
                 .spacing([14.0, 8.0])
@@ -1036,31 +1161,38 @@ impl App {
                     ui.strong("Base (todos)");
                     ui.end_row();
 
-                    for parent in &parents {
-                        let Some(mut a) = self.config.agents.get(parent).cloned() else {
-                            continue;
-                        };
-                        ui.label(parent);
+                    for e in &entries {
+                        let mut a = e.agent.clone();
+                        let mut changed = false;
+                        ui.label(&e.label);
 
                         for t in &targets {
                             let cur = model::effective_effect(&a.permissions, "subagent", t);
                             let mut sel = cur.clone();
-                            let id = format!("sa_{parent}_{t}");
+                            let id = format!("sa_{}_{t}", e.label);
                             if effect_combo(ui, &id, &mut sel) {
                                 model::set_rule(&mut a.permissions, "subagent", t, sel.as_deref());
+                                changed = true;
                             }
                         }
 
                         let mut base = model::effective_effect(&a.permissions, "subagent", "*");
-                        let id = format!("sb_{parent}");
+                        let id = format!("sb_{}", e.label);
                         if effect_combo(ui, &id, &mut base) {
                             model::set_rule(&mut a.permissions, "subagent", "*", base.as_deref());
+                            changed = true;
                         }
                         ui.end_row();
 
-                        self.config.agents.insert(parent.clone(), a);
+                        if changed {
+                            commits.push((e.key.clone(), a));
+                        }
                     }
                 });
+
+            for (key, a) in commits {
+                self.commit_agent(&key, a);
+            }
 
             ui.add_space(10.0);
             ui.label(
