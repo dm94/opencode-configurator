@@ -551,8 +551,9 @@ mod tests {
         let mut agent = Agent::default();
         agent.mode = Some("subagent".into());
         cfg.agents.insert("reviewer".into(), agent);
-        cfg.save(&path, Lang::En).unwrap();
-        let loaded = Config::load(&path, Lang::En).unwrap();
+        let en = Lang::from_system();
+        cfg.save(&path, en).unwrap();
+        let loaded = Config::load(&path, en).unwrap();
         assert_eq!(loaded.agents["reviewer"].mode.as_deref(), Some("subagent"));
         assert_eq!(loaded.schema.as_deref(), Some(DEFAULT_SCHEMA));
         let _ = fs::remove_dir_all(&dir);

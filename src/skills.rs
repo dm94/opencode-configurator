@@ -339,13 +339,14 @@ mod tests {
         assert!(!valid_skill_id("-bad"));
         let root = std::env::temp_dir().join(format!("occ-create-{}", std::process::id()));
         let doc = SkillDoc { name: "Demo".into(), description: "Demo skill".into(), body: "Do it".into() };
-        let path = create_skill(&root, "demo", &doc, true, Lang::En).unwrap();
+        let lang = Lang::from_system();
+        let path = create_skill(&root, "demo", &doc, true, lang).unwrap();
         assert!(path.exists());
         assert!(path.ends_with("SKILL.md"));
         assert_eq!(path.parent().unwrap().file_name().unwrap(), "demo");
-        let (back, _) = read_skill(&path, Lang::En).unwrap();
+        let (back, _) = read_skill(&path, lang).unwrap();
         assert_eq!(back, doc);
-        assert!(create_skill(&root, "demo", &doc, true, Lang::En).is_err());
+        assert!(create_skill(&root, "demo", &doc, true, lang).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
