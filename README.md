@@ -89,7 +89,18 @@ Screenshots welcome! Open a pull request with images in `docs/screenshots/`.
 
 ### Download
 
-Grab the latest `opencode-configurator.exe` from the [Releases](https://github.com/dm94/opencode-configurator/releases) page.
+Grab the binary for your system from the [Releases](https://github.com/dm94/opencode-configurator/releases) page:
+
+| System | File |
+| --- | --- |
+| Windows x64 | `opencode-configurator-windows-x86_64.exe` |
+| Linux x64 | `opencode-configurator-linux-x86_64` |
+| macOS Apple Silicon | `opencode-configurator-macos-aarch64` |
+| macOS Intel | `opencode-configurator-macos-x86_64` |
+
+On Linux and macOS, make the file executable first: `chmod +x opencode-configurator-*`.
+
+Releases are built automatically by GitHub Actions when a tag like `v0.1.0` is pushed. The workflow runs the tests, builds the four binaries and attaches them to the release. You can also start it by hand from the Actions tab (**Release** → **Run workflow**) with a tag name.
 
 ### Build from source
 
